@@ -1,0 +1,21 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Packaging / build artifacts
+build/
+dist/
+*.egg-info/
+
+# Temporary and local output files
+*.out
+*.log
+*.tmp
+*~
+.DS_Store
+
+# Virtual environments
+.venv/
+venv/
+env/
