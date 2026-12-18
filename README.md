@@ -1,6 +1,6 @@
 # `dockver`
 
-![Version](https://img.shields.io/badge/version-2.5.0-blue.svg)
+![Version](https://img.shields.io/badge/version-2.6.0-blue.svg)
 ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 
@@ -12,6 +12,9 @@ It scans a directory of Docker Compose stacks, inspects local images and running
 
 ## Features
 
+- **Host-Wide Auto-Discovery (Run From Anywhere)**:
+  - Run bare `dockver` from any directory — if the current directory contains no compose files, `dockver` automatically discovers every Compose stack on the host via Docker Engine container labels (`com.docker.compose.project.config_files` / `working_dir`), scans sibling folders of discovered stack roots to catch `docker compose down` stacks too, and includes standalone `docker run` containers.
+  - Standing inside a single stack directory scopes cleanly to that stack; pass `-A` / `--all` to force host-wide discovery from anywhere, or pass an explicit directory path (`dockver /path/to/stacks`).
 - **Zero-Pull-Quota Upstream Checks**:
   - Docker Hub images query the public Hub metadata API (`hub.docker.com/v2/...`), consuming **0 pull quota** and remaining immune to anonymous `429 Too Many Requests` limits.
   - Non-Docker-Hub registries (`ghcr.io`, `lscr.io`, `quay.io`, etc.) inspect manifests via `docker buildx imagetools inspect` without pulling layers.
@@ -65,7 +68,8 @@ pip install -e .
 ### Commands
 
 ```bash
-dockver                       # Scan current directory (interactive TUI)
+dockver                       # Auto-discover current dir or host-wide stacks & containers (TUI)
+dockver -A                    # Force host-wide discovery even from inside a single stack dir
 dockver /home/hu5h/docker     # Scan a specific Docker stacks directory
 dockver -s                    # Print static overview table and exit
 dockver -u                    # Show only outdated / restart-needed / error services

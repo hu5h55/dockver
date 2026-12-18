@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.6.0] - 2026-12-18
+
+### Added
+- **Host-Wide Auto-Discovery (Zero-Config, Run From Anywhere)**:
+  - Running bare `dockver` outside a compose directory (e.g. from `~` or `/tmp`) now automatically discovers every Docker Compose stack on the host via Docker Engine labels (`com.docker.compose.project.config_files` and `working_dir`), resolves sibling directories of discovered stack roots to catch `docker compose down` stacks as well, and surfaces standalone `docker run` containers under `(standalone)`.
+  - Standing inside a single stack directory (e.g. `~/docker/jellyfin`) continues to scope cleanly to that stack; added `-A` / `--all` to force host-wide discovery from any directory, while passing an explicit path (`dockver /path/to/dir`) remains strictly scoped.
+  - Added full standalone `docker run` container action support (`docker pull`, `docker restart`, logs, raw OCI labels, and pull-only handling inside `Update All` without invoking `docker compose`).
+  - Interactive `r` rescan preserves host-wide mode cleanly and displays the discovered root label in the overview banner.
+
+### Changed
+- **Live Braille Progress Spinners Across All Operations (`ncrush` v1.1.0)**:
+  - Upgraded `SPINNER_FRAMES` in `run_streaming_steps` (Update All, Pull, Compose Up/Restart, Cleanup) from legacy ASCII `('|', '/', '-', '\\')` to the 10-frame 1-cell Braille spinner (`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`) at 80ms cadence (~12.5 fps).
+  - Added a thread-safe background ticker inside Docker socket pulls (`run_socket_pull`) so the Braille spinner and cumulative elapsed timer continue animating smoothly while connecting to upstream registries or extracting large layers with no JSON progress events.
+  - Replaced all static startup (`collect_all`, `--hygiene`) and interactive (`draw_busy`) scanning/refresh banners with `run_with_spinner(..., progress=True)`, showing a live 10-cell percentage bar and current image/storage target (`jellyfin:latest (5/18)`, `docker storage`), automatically silenced when piped or in `--json` mode.
+  - Expanded `tests/test_dockver.py` to 20 tests covering host-wide discovery (compose labels + sibling `down` stacks + standalone `docker run` containers), Braille `SPINNER_FRAMES`, live execution output frames, and `run_with_spinner()` percentage/phase reporting and teardown.
+
+---
+
 ## [2.5.0] - 2026-12-18
 
 ### Added

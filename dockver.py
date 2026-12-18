@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 ################################################################################
 # dockver — Docker Compose Local vs Upstream Version TUI/CLI (ncrush UIUX)
-# Version: 2.5.0
+# Version: 2.6.0
 ################################################################################
 
-VERSION = "2.5.0"
+VERSION = "2.6.0"
 
 import argparse
 import base64
@@ -22,6 +22,7 @@ import subprocess
 import sys
 import termios
 import textwrap
+import threading
 import time
 import tty
 import unicodedata
@@ -169,7 +170,7 @@ apply_ncrush_theme('dark')
 ANSI_RE = re.compile(r'\x1b\[[0-9;]*[a-zA-Z]')
 COMPOSE_CANDIDATES = ('compose.yaml', 'compose.yml', 'docker-compose.yml', 'docker-compose.yaml')
 ENV_VAR_RE = re.compile(r'\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?-([^}]*))?\}')
-SPINNER_FRAMES = ('|', '/', '-', '\\')
+SPINNER_FRAMES = ('⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏')
 
 
 ################################################################################
@@ -305,6 +306,93 @@ def find_ncrush_marker(visible_lines: list):
     return None
 
 
+def run_with_spinner(
+    label: str,
+    fn,
+    *args,
+    color=None,
+    clear_screen: bool = False,
+    enabled: bool = True,
+    progress: bool = False,
+    **kwargs,
+):
+    """Run blocking `fn(*args, **kwargs)` with a live Braille spinner, percentage bar & active phase."""
+    if not enabled or not sys.stdout.isatty():
+        return fn(*args, **kwargs)
+
+    if color is None:
+        color = CYAN
+
+    state = {'pct': None, 'detail': ''}
+    state_lock = threading.Lock()
+    result, err = [None], [None]
+    finished = threading.Event()
+
+    def _report(pct=None, detail=None, done=None, total=None):
+        with state_lock:
+            if done is not None and total:
+                pct = int(round((done / total) * 100))
+            if pct is not None:
+                state['pct'] = max(0, min(100, int(pct)))
+            if detail is not None:
+                state['detail'] = str(detail)
+
+    call_kwargs = dict(kwargs)
+    if progress:
+        call_kwargs['on_progress'] = _report
+
+    def _worker():
+        try:
+            result[0] = fn(*args, **call_kwargs)
+        except BaseException as exc:
+            err[0] = exc
+        finally:
+            finished.set()
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+
+    if clear_screen:
+        sys.stdout.write('\033[H\033[J')
+    else:
+        sys.stdout.write('\033[?25l')
+
+    idx = 0
+    try:
+        while True:
+            frame = SPINNER_FRAMES[idx % len(SPINNER_FRAMES)]
+            with state_lock:
+                cur_pct = state['pct']
+                cur_detail = state['detail']
+            cols = shutil.get_terminal_size((80, 24)).columns
+            bar_part = ''
+            if cur_pct is not None:
+                if cols >= 72:
+                    filled = int(round((cur_pct / 100.0) * 10))
+                    bar_part = f'  {color}{"█" * filled}{DARK_GRAY}{"░" * (10 - filled)}{RESET} {WHITE}{cur_pct:3d}%{RESET}'
+                else:
+                    bar_part = f'  {WHITE}{cur_pct:3d}%{RESET}'
+            detail_part = f'  {GRAY}· {cur_detail}{RESET}' if cur_detail else ''
+            if clear_screen:
+                raw_line = f'  {color}{BOLD}{frame} {label}{RESET}{bar_part}{detail_part}'
+                sys.stdout.write(f'\033[2;1H\033[2K{truncate_ansi(raw_line, max(20, cols - 1))}')
+            else:
+                raw_line = f'  {color}{BOLD}{frame}{RESET} {label}{bar_part}{detail_part}'
+                sys.stdout.write(f'\r\033[2K{truncate_ansi(raw_line, max(20, cols - 1))}')
+            sys.stdout.flush()
+            if finished.wait(0.08):
+                break
+            idx += 1
+    finally:
+        if not clear_screen:
+            sys.stdout.write('\033[2K\r\033[?25h')
+            sys.stdout.flush()
+
+    if err[0] is not None:
+        raise err[0]
+    return result[0]
+
+
 def render_full_span_row(text: str, total_inner_w: int, col=None, indent='  ', bg: str = '') -> str:
     if col is None:
         col = DARK_GRAY
@@ -358,6 +446,72 @@ def expand_vars(val: str, env: dict) -> str:
     return ENV_VAR_RE.sub(repl, val)
 
 
+def _parse_compose_dir(sdir: Path, compose_file: Path = None, stack_name: str = None) -> list:
+    """Parse a single Compose directory into normalized service item dicts."""
+    if compose_file is None:
+        compose_file = next((sdir / c for c in COMPOSE_CANDIDATES if (sdir / c).is_file()), None)
+    if compose_file is None or not compose_file.is_file():
+        return []
+    sname = stack_name or sdir.name
+    env = load_dotenv(sdir)
+    try:
+        data = yaml.safe_load(compose_file.read_text(encoding='utf-8', errors='ignore')) or {}
+    except Exception as e:
+        return [{
+            'id': f'{sname}/(error)',
+            'stack': sname,
+            'service': '(parse error)',
+            'container_name': '',
+            'image': '',
+            'compose_file': str(compose_file),
+            'stack_dir': str(sdir),
+            'compose_project': '',
+            'standalone': False,
+            'parse_error': str(e),
+        }]
+
+    proj_name = str(data.get('name') or '').strip()
+    services = data.get('services') or {}
+    items = []
+    for svc_name, svc_cfg in services.items():
+        if not isinstance(svc_cfg, dict):
+            continue
+        raw_img = svc_cfg.get('image')
+        if not raw_img:
+            continue
+        img = expand_vars(str(raw_img).strip(), env)
+        cname = expand_vars(str(svc_cfg.get('container_name', '')).strip(), env)
+        items.append({
+            'id': f'{sname}/{svc_name}',
+            'stack': sname,
+            'service': svc_name,
+            'container_name': cname,
+            'image': img,
+            'compose_file': str(compose_file),
+            'stack_dir': str(sdir),
+            'compose_project': proj_name or sdir.name,
+            'standalone': False,
+            'parse_error': None,
+        })
+    return items
+
+
+def has_local_compose(root_dir: Path) -> bool:
+    """Fast check whether root_dir (or any direct non-hidden child) contains a Compose file."""
+    try:
+        for cand in COMPOSE_CANDIDATES:
+            if (root_dir / cand).is_file():
+                return True
+        for entry in root_dir.iterdir():
+            if entry.is_dir() and not entry.name.startswith('.'):
+                for cand in COMPOSE_CANDIDATES:
+                    if (entry / cand).is_file():
+                        return True
+    except OSError:
+        pass
+    return False
+
+
 def discover_services(root_dir: Path) -> list:
     stack_dirs = []
     for cand in COMPOSE_CANDIDATES:
@@ -366,7 +520,11 @@ def discover_services(root_dir: Path) -> list:
             break
 
     if not stack_dirs:
-        for entry in sorted(root_dir.iterdir(), key=lambda p: p.name.lower()):
+        try:
+            entries = sorted(root_dir.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            entries = []
+        for entry in entries:
             if entry.is_dir() and not entry.name.startswith('.'):
                 for cand in COMPOSE_CANDIDATES:
                     if (entry / cand).is_file():
@@ -375,43 +533,121 @@ def discover_services(root_dir: Path) -> list:
 
     items = []
     for sdir in stack_dirs:
-        compose_file = next(sdir / c for c in COMPOSE_CANDIDATES if (sdir / c).is_file())
-        env = load_dotenv(sdir)
-        try:
-            data = yaml.safe_load(compose_file.read_text(encoding='utf-8', errors='ignore')) or {}
-        except Exception as e:
-            items.append({
-                'id': f'{sdir.name}/(error)',
-                'stack': sdir.name,
-                'service': '(parse error)',
-                'container_name': '',
-                'image': '',
-                'compose_file': str(compose_file),
-                'stack_dir': str(sdir),
-                'parse_error': str(e),
-            })
-            continue
-
-        services = data.get('services') or {}
-        for svc_name, svc_cfg in services.items():
-            if not isinstance(svc_cfg, dict):
-                continue
-            raw_img = svc_cfg.get('image')
-            if not raw_img:
-                continue
-            img = expand_vars(str(raw_img).strip(), env)
-            cname = expand_vars(str(svc_cfg.get('container_name', '')).strip(), env)
-            items.append({
-                'id': f'{sdir.name}/{svc_name}',
-                'stack': sdir.name,
-                'service': svc_name,
-                'container_name': cname,
-                'image': img,
-                'compose_file': str(compose_file),
-                'stack_dir': str(sdir),
-                'parse_error': None,
-            })
+        items.extend(_parse_compose_dir(sdir))
     return items
+
+
+def discover_host_services(containers: dict, include_siblings: bool = True):
+    """
+    Host-wide Docker discovery (Option 1: Docker Engine labels + sibling Compose folders + standalone containers).
+    Returns: (items: list[dict], discovered_roots: list[Path])
+    """
+    stack_map = OrderedDict()  # resolved stack_dir -> compose_file Path (or None to auto-pick)
+    parent_roots = OrderedDict()  # resolved parent_dir -> True
+
+    for cinfo in containers.get('all', []):
+        raw_cfgs = (cinfo.get('compose_config_files') or '').strip()
+        raw_wdir = (cinfo.get('compose_working_dir') or '').strip()
+
+        chosen_cf = None
+        if raw_cfgs:
+            for part in raw_cfgs.split(','):
+                p = Path(part.strip())
+                if p.is_file():
+                    chosen_cf = p.resolve()
+                    break
+
+        sdir = None
+        if raw_wdir:
+            wp = Path(raw_wdir)
+            if wp.is_dir():
+                sdir = wp.resolve()
+        if sdir is None and chosen_cf is not None:
+            sdir = chosen_cf.parent
+
+        if sdir is not None:
+            if chosen_cf is None:
+                chosen_cf = next(((sdir / c).resolve() for c in COMPOSE_CANDIDATES if (sdir / c).is_file()), None)
+            if chosen_cf is not None:
+                if sdir not in stack_map:
+                    stack_map[sdir] = chosen_cf
+                parent = sdir.parent
+                if parent != sdir and parent != parent.parent:
+                    parent_roots[parent] = True
+
+    # Option 1: scan sibling directories of discovered compose stack parents (catches `down` stacks too!)
+    if include_siblings:
+        for parent in list(parent_roots.keys()):
+            try:
+                children = sorted(parent.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                continue
+            for entry in children:
+                if not entry.is_dir() or entry.name.startswith('.'):
+                    continue
+                rdir = entry.resolve()
+                if rdir in stack_map:
+                    continue
+                cf = next(((rdir / c).resolve() for c in COMPOSE_CANDIDATES if (rdir / c).is_file()), None)
+                if cf is not None:
+                    stack_map[rdir] = cf
+
+    # Disambiguate if two stacks under different roots share the exact same folder name
+    name_counts = {}
+    for sdir in stack_map:
+        name_counts[sdir.name] = name_counts.get(sdir.name, 0) + 1
+
+    items = []
+    for sdir in sorted(stack_map.keys(), key=lambda p: (p.name.lower(), str(p))):
+        sname = f'{sdir.parent.name}/{sdir.name}' if name_counts.get(sdir.name, 0) > 1 else sdir.name
+        items.extend(_parse_compose_dir(sdir, compose_file=stack_map[sdir], stack_name=sname))
+
+    # Track which Docker Engine containers are already represented by a Compose service
+    matched_cids = set()
+    by_name = containers.get('by_name', {})
+    by_compose = containers.get('by_compose', {})
+    by_wdir_svc = {
+        (c.get('compose_working_dir', ''), c.get('compose_service', '')): c
+        for c in containers.get('all', [])
+        if c.get('compose_working_dir') and c.get('compose_service')
+    }
+    for it in items:
+        c = None
+        if it['container_name'] and it['container_name'] in by_name:
+            c = by_name[it['container_name']]
+        elif (it.get('stack_dir', ''), it['service']) in by_wdir_svc:
+            c = by_wdir_svc[(it.get('stack_dir', ''), it['service'])]
+        elif (it.get('compose_project') or it['stack'], it['service']) in by_compose:
+            c = by_compose[(it.get('compose_project') or it['stack'], it['service'])]
+        elif (it['stack'], it['service']) in by_compose:
+            c = by_compose[(it['stack'], it['service'])]
+        elif it['service'] in by_name:
+            c = by_name[it['service']]
+        if c and c.get('id'):
+            matched_cids.add(c['id'])
+
+    # Append standalone `docker run` containers (or compose containers whose file no longer exists on disk)
+    for cinfo in sorted(containers.get('all', []), key=lambda c: c.get('name', '').lower()):
+        if cinfo.get('id') in matched_cids:
+            continue
+        img = (cinfo.get('config_image') or '').strip()
+        cname = (cinfo.get('name') or cinfo.get('id') or '').strip()
+        if not img or not cname:
+            continue
+        items.append({
+            'id': f'(standalone)/{cname}',
+            'stack': '(standalone)',
+            'service': cname,
+            'container_name': cname,
+            'image': img,
+            'compose_file': '',
+            'stack_dir': '',
+            'compose_project': '',
+            'standalone': True,
+            'parse_error': None,
+        })
+
+    return items, list(parent_roots.keys())
 
 
 ################################################################################
@@ -483,19 +719,22 @@ def get_running_containers() -> dict:
     r = subprocess.run(['docker', 'ps', '-a', '--format', '{{.ID}}'], capture_output=True, text=True, timeout=15)
     ids = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
     if not ids:
-        return {'by_name': {}, 'by_compose': {}}
+        return {'by_name': {}, 'by_compose': {}, 'all': []}
 
     r2 = subprocess.run(['docker', 'inspect'] + ids, capture_output=True, text=True, timeout=20)
     if r2.returncode != 0:
-        return {'by_name': {}, 'by_compose': {}}
+        return {'by_name': {}, 'by_compose': {}, 'all': []}
 
     by_name = {}
     by_compose = {}
+    all_ctrs = []
     for c in json.loads(r2.stdout):
         name = c.get('Name', '').lstrip('/')
         state = c.get('State', {})
         health = (state.get('Health') or {}).get('Status', '')
         labels = (c.get('Config') or {}).get('Labels') or {}
+        proj = labels.get('com.docker.compose.project', '')
+        svc = labels.get('com.docker.compose.service', '')
         info = {
             'id': c.get('Id', '')[:12],
             'name': name,
@@ -505,14 +744,17 @@ def get_running_containers() -> dict:
             'started_at': fmt_iso_date(state.get('StartedAt', '')),
             'image_id': c.get('Image', ''),
             'config_image': (c.get('Config') or {}).get('Image', ''),
+            'compose_project': proj,
+            'compose_service': svc,
+            'compose_working_dir': labels.get('com.docker.compose.project.working_dir', ''),
+            'compose_config_files': labels.get('com.docker.compose.project.config_files', ''),
         }
+        all_ctrs.append(info)
         if name:
             by_name[name] = info
-        proj = labels.get('com.docker.compose.project')
-        svc = labels.get('com.docker.compose.service')
         if proj and svc:
             by_compose[(proj, svc)] = info
-    return {'by_name': by_name, 'by_compose': by_compose}
+    return {'by_name': by_name, 'by_compose': by_compose, 'all': all_ctrs}
 
 
 def inspect_local_image(image_ref: str) -> dict:
@@ -761,6 +1003,8 @@ def check_item(item: dict, containers: dict, plat: str, upstream_cache: dict = N
     cinfo = None
     if item['container_name'] and item['container_name'] in containers['by_name']:
         cinfo = containers['by_name'][item['container_name']]
+    elif (item.get('compose_project') or item['stack'], item['service']) in containers['by_compose']:
+        cinfo = containers['by_compose'][(item.get('compose_project') or item['stack'], item['service'])]
     elif (item['stack'], item['service']) in containers['by_compose']:
         cinfo = containers['by_compose'][(item['stack'], item['service'])]
     elif item['service'] in containers['by_name']:
@@ -1017,7 +1261,7 @@ def parse_docker_df(data: dict, volumes_skipped: bool = False) -> dict:
     }
 
 
-def collect_docker_hygiene(timeout: float = 15.0) -> dict:
+def collect_docker_hygiene(timeout: float = 15.0, on_progress=None) -> dict:
     """Query Docker Engine /system/df over unix socket with fast fallback if volume scan times out."""
     if not os.access(DOCKER_SOCK, os.R_OK):
         return {'ok': False, 'error': f'Cannot access {DOCKER_SOCK}'}
@@ -1037,12 +1281,20 @@ def collect_docker_hygiene(timeout: float = 15.0) -> dict:
             except Exception:
                 pass
 
+    if on_progress:
+        on_progress(pct=20, detail='docker /system/df')
     try:
         data = _query('/system/df', timeout)
+        if on_progress:
+            on_progress(pct=95, detail='parsing storage')
         return parse_docker_df(data, volumes_skipped=False)
     except (socket.timeout, TimeoutError):
+        if on_progress:
+            on_progress(pct=60, detail='retrying without volumes')
         try:
             data = _query('/system/df?type=image&type=container&type=build-cache', 10.0)
+            if on_progress:
+                on_progress(pct=95, detail='parsing storage')
             return parse_docker_df(data, volumes_skipped=True)
         except Exception as e2:
             return {'ok': False, 'error': f'Docker df timeout: {e2}'}
@@ -1050,9 +1302,22 @@ def collect_docker_hygiene(timeout: float = 15.0) -> dict:
         return {'ok': False, 'error': str(e)}
 
 
-def collect_all(root_dir: Path, workers: int = 8) -> dict:
-    items = discover_services(root_dir)
+def collect_all(root_dir: Path = None, workers: int = 8, on_progress=None, host_wide: bool = False) -> dict:
+    if on_progress:
+        on_progress(pct=5, detail='host containers & compose stacks' if (host_wide or root_dir is None) else 'compose files & containers')
     containers = get_running_containers()
+    discovered_roots = []
+    if host_wide or root_dir is None:
+        items, discovered_roots = discover_host_services(containers, include_siblings=True)
+        if len(discovered_roots) == 1:
+            root_label = f'{discovered_roots[0]} (host-wide)'
+        elif len(discovered_roots) > 1:
+            root_label = f'host-wide ({len(discovered_roots)} stack roots)'
+        else:
+            root_label = 'host-wide (Docker Engine)'
+    else:
+        items = discover_services(root_dir)
+        root_label = str(root_dir)
     plat = host_platform_key()
 
     local_by_img = {}
@@ -1067,21 +1332,41 @@ def collect_all(root_dir: Path, workers: int = 8) -> dict:
             unique_imgs.append(img)
             local_by_img[img] = inspect_local_image(img)
 
+    total_work = len(unique_imgs) + 1
+    pending_imgs = OrderedDict((img, img.split('/')[-1].split('@')[0][:22]) for img in unique_imgs)
+    if on_progress:
+        first_lbl = next(iter(pending_imgs.values()), 'docker storage')
+        on_progress(pct=12, detail=f'{first_lbl} (0/{total_work})')
+
     upstream_cache = {}
+    hygiene = None
+    completed = 0
     with ThreadPoolExecutor(max_workers=workers + 1) as pool:
         hygiene_fut = pool.submit(collect_docker_hygiene)
-        fmap = {
-            pool.submit(inspect_upstream_image, img, plat, local_by_img[img]): img
-            for img in unique_imgs
-        }
-        for fut in as_completed(fmap):
-            upstream_cache[fmap[fut]] = fut.result()
-        hygiene = hygiene_fut.result()
+        all_futs = {hygiene_fut: ('hygiene', None)}
+        for img in unique_imgs:
+            all_futs[pool.submit(inspect_upstream_image, img, plat, local_by_img[img])] = ('img', img)
+        for fut in as_completed(all_futs):
+            kind, img = all_futs[fut]
+            if kind == 'hygiene':
+                hygiene = fut.result()
+                done_lbl = 'docker storage'
+            else:
+                upstream_cache[img] = fut.result()
+                done_lbl = pending_imgs.pop(img, img.split('/')[-1].split('@')[0][:22])
+            completed += 1
+            if on_progress:
+                on_progress(pct=12 + int((completed / max(1, total_work)) * 84), detail=f'{done_lbl} ({completed}/{total_work})')
 
     results = [check_item(it, containers, plat, upstream_cache=upstream_cache) for it in items]
+    if on_progress:
+        on_progress(pct=100, detail='done')
 
     return {
-        'root_dir': root_dir,
+        'root_dir': root_dir if not (host_wide or root_dir is None) else (discovered_roots[0] if len(discovered_roots) == 1 else None),
+        'root_label': root_label,
+        'host_wide': bool(host_wide or root_dir is None),
+        'discovered_roots': [str(p) for p in discovered_roots],
         'platform': plat,
         'services': results,
         'hygiene': hygiene,
@@ -1089,8 +1374,10 @@ def collect_all(root_dir: Path, workers: int = 8) -> dict:
     }
 
 
-def refresh_services(telemetry: dict, item_ids: list):
+def refresh_services(telemetry: dict, item_ids: list, on_progress=None):
     """Fast refresh for one or more service IDs."""
+    if on_progress:
+        on_progress(pct=10, detail='containers & local images')
     containers = get_running_containers()
     plat = telemetry['platform']
     id_set = set(item_ids)
@@ -1107,17 +1394,29 @@ def refresh_services(telemetry: dict, item_ids: list):
             unique_imgs.append(img)
             local_by_img[img] = inspect_local_image(img)
 
+    pending_imgs = OrderedDict((img, img.split('/')[-1].split('@')[0][:22]) for img in unique_imgs)
+    if on_progress and unique_imgs:
+        on_progress(pct=15, detail=f'{next(iter(pending_imgs.values()))} (0/{len(unique_imgs)})')
+
     upstream_cache = {}
+    completed = 0
     with ThreadPoolExecutor(max_workers=min(6, max(1, len(unique_imgs)))) as pool:
         fmap = {pool.submit(inspect_upstream_image, img, plat, local_by_img[img]): img for img in unique_imgs}
         for fut in as_completed(fmap):
-            upstream_cache[fmap[fut]] = fut.result()
+            img = fmap[fut]
+            upstream_cache[img] = fut.result()
+            done_lbl = pending_imgs.pop(img, img.split('/')[-1].split('@')[0][:22])
+            completed += 1
+            if on_progress:
+                on_progress(pct=15 + int((completed / max(1, len(unique_imgs))) * 80), detail=f'{done_lbl} ({completed}/{len(unique_imgs)})')
 
     for idx, r in enumerate(telemetry['services']):
         if r['id'] in id_set:
-            base = {k: r[k] for k in ('id', 'stack', 'service', 'container_name', 'image', 'compose_file', 'stack_dir', 'parse_error')}
+            base = {k: r.get(k) for k in ('id', 'stack', 'service', 'container_name', 'image', 'compose_file', 'stack_dir', 'compose_project', 'standalone', 'parse_error')}
             telemetry['services'][idx] = check_item(base, containers, plat, upstream_cache=upstream_cache)
     telemetry['updated_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    if on_progress:
+        on_progress(pct=100, detail='done')
 
 
 ################################################################################
@@ -1133,8 +1432,8 @@ def short_child_name(stack: str, service: str) -> str:
 
 def service_label(r: dict) -> str:
     st, sv = r['stack'], r['service']
-    if st.lower() == sv.lower():
-        return st
+    if st == '(standalone)' or st.lower() == sv.lower():
+        return sv
     return f'{st}/{short_child_name(st, sv)}'
 
 
@@ -1462,94 +1761,96 @@ def run_streaming_steps(steps: list, title: str, layout: dict):
     total_session_bytes = 0
     session_t0 = time.time()
     spin_i = 0
+    draw_lock = threading.Lock()
 
     def draw(cur_idx: int, cur_elapsed: float, dl_info: dict = None):
         nonlocal spin_i
-        spin = SPINNER_FRAMES[spin_i % len(SPINNER_FRAMES)]
-        spin_i += 1
-        total_elapsed = max(0.0, time.time() - session_t0)
-        lines = []
-        sess_dl_str = f' · Total DL: {fmt_bytes_precise(total_session_bytes + (dl_info["dl_cur"] if dl_info else 0))}' if (total_session_bytes or (dl_info and dl_info['dl_cur'])) else ''
-        lines.append(f'  {BOLD}{CYAN}dockver{RESET} {GRAY}v{VERSION}{RESET}  {DARK_GRAY}│{RESET}  {YELLOW}{BOLD}Executing Live Task{RESET}{GRAY}{sess_dl_str}{RESET}')
-        lines.append(render_junction_line([], [inner_w - 2], '╭', '╮', '─', DARK_GRAY, indent))
-        lines.append(render_full_span_row(
-            f'{BOLD}{WHITE}{title}{RESET}   {CYAN}[{spin} Step {min(cur_idx + 1, len(steps))}/{len(steps)} · {fmt_elapsed(total_elapsed)}]{RESET}',
-            inner_w, DARK_GRAY, indent
-        ))
-        lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
-
-        max_steps_shown = 9
-        start_s = max(0, min(cur_idx - 4, len(steps) - max_steps_shown))
-        end_s = min(len(steps), start_s + max_steps_shown)
-        for idx in range(start_s, end_s):
-            st = step_states[idx]
-            lbl = steps[idx]['label']
-            note = steps[idx].get('note', '')
-            if st == 'ok':
-                icon = f'{GREEN}■{RESET}'
-                tail = f'{GREEN}DONE{RESET} {GRAY}({step_metrics[idx]}){RESET}'
-            elif st == 'fail':
-                icon = f'{RED}■{RESET}'
-                tail = f'{RED}FAILED{RESET} {GRAY}({step_metrics[idx]}){RESET}'
-            elif st == 'skipped':
-                icon = f'{DARK_GRAY}·{RESET}'
-                tail = f'{DARK_GRAY}skipped (pull failed){RESET}'
-            elif st == 'running':
-                icon = f'{YELLOW}{BOLD}{spin}{RESET}'
-                tail = f'{YELLOW}RUNNING ({cur_elapsed:0.1f}s){RESET}  {GRAY}{note}{RESET}'
-            else:
-                icon = f'{DARK_GRAY}○{RESET}'
-                tail = f'{DARK_GRAY}queued{RESET}'
-            lines.append(render_full_span_row(f'  {icon} {WHITE if st == "running" else GRAY}{lbl:<28}{RESET}  {tail}', inner_w, DARK_GRAY, indent))
-
-        # Live Download Progress Meter (bytes, %, MB/s, layers)
-        lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
-        if dl_info:
-            cur_b = dl_info['dl_cur']
-            tot_b = dl_info['dl_tot']
-            spd   = dl_info['speed']
-            phase = dl_info['phase']
-            if tot_b > 0:
-                pct = (cur_b / tot_b) * 100.0
-                bar = render_progress_bar(pct, width=24)
-                lines.append(render_full_span_row(
-                    f'{BOLD}{WHITE}Transfer:{RESET} [{bar}] {WHITE}{pct:5.1f}%{RESET}  '
-                    f'{CYAN}{fmt_bytes_precise(cur_b)} / {fmt_bytes_precise(tot_b)}{RESET}  '
-                    f'{YELLOW}@ {fmt_rate(spd)}{RESET}',
-                    inner_w, DARK_GRAY, indent
-                ))
-            else:
-                lines.append(render_full_span_row(
-                    f'{BOLD}{WHITE}Transfer:{RESET} {CYAN}{phase}{RESET}  '
-                    f'{GRAY}(waiting for layer byte totals...){RESET}',
-                    inner_w, DARK_GRAY, indent
-                ))
+        with draw_lock:
+            spin = SPINNER_FRAMES[spin_i % len(SPINNER_FRAMES)]
+            spin_i += 1
+            total_elapsed = max(0.0, time.time() - session_t0)
+            lines = []
+            sess_dl_str = f' · Total DL: {fmt_bytes_precise(total_session_bytes + (dl_info["dl_cur"] if dl_info else 0))}' if (total_session_bytes or (dl_info and dl_info['dl_cur'])) else ''
+            lines.append(f'  {BOLD}{CYAN}dockver{RESET} {GRAY}v{VERSION}{RESET}  {DARK_GRAY}│{RESET}  {YELLOW}{BOLD}Executing Live Task{RESET}{GRAY}{sess_dl_str}{RESET}')
+            lines.append(render_junction_line([], [inner_w - 2], '╭', '╮', '─', DARK_GRAY, indent))
             lines.append(render_full_span_row(
-                f'{GRAY}Layers:   {RESET}{CYAN}{dl_info["n_dl"]} downloading{RESET} {DARK_GRAY}·{RESET} '
-                f'{YELLOW}{dl_info["n_ext"]} extracting{RESET} {DARK_GRAY}·{RESET} '
-                f'{GREEN}{dl_info["n_done"]} complete{RESET} {DARK_GRAY}·{RESET} '
-                f'{GRAY}{dl_info["n_cached"]} cached{RESET}',
+                f'{BOLD}{WHITE}{title}{RESET}   {CYAN}[{spin} Step {min(cur_idx + 1, len(steps))}/{len(steps)} · {fmt_elapsed(total_elapsed)}]{RESET}',
                 inner_w, DARK_GRAY, indent
             ))
-        else:
-            cmd_disp = ' '.join(steps[cur_idx]['cmd']) if (0 <= cur_idx < len(steps) and steps[cur_idx].get('cmd')) else ''
-            lines.append(render_full_span_row(f'{GRAY}$ {cmd_disp}{RESET}', inner_w, DARK_GRAY, indent))
+            lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
 
-        lines.append(render_full_span_row(f'{BOLD}{CYAN}Live Output:{RESET}', inner_w, DARK_GRAY, indent))
-        shown_logs = log_tail[-10:] if log_tail else ['Starting...']
-        for lg in shown_logs:
-            lines.append(render_full_span_row(f'  {GRAY}{lg}{RESET}', inner_w, DARK_GRAY, indent))
-        for _ in range(max(0, 10 - len(shown_logs))):
-            lines.append(render_full_span_row('', inner_w, DARK_GRAY, indent))
+            max_steps_shown = 9
+            start_s = max(0, min(cur_idx - 4, len(steps) - max_steps_shown))
+            end_s = min(len(steps), start_s + max_steps_shown)
+            for idx in range(start_s, end_s):
+                st = step_states[idx]
+                lbl = steps[idx]['label']
+                note = steps[idx].get('note', '')
+                if st == 'ok':
+                    icon = f'{GREEN}■{RESET}'
+                    tail = f'{GREEN}DONE{RESET} {GRAY}({step_metrics[idx]}){RESET}'
+                elif st == 'fail':
+                    icon = f'{RED}■{RESET}'
+                    tail = f'{RED}FAILED{RESET} {GRAY}({step_metrics[idx]}){RESET}'
+                elif st == 'skipped':
+                    icon = f'{DARK_GRAY}·{RESET}'
+                    tail = f'{DARK_GRAY}skipped (pull failed){RESET}'
+                elif st == 'running':
+                    icon = f'{YELLOW}{BOLD}{spin}{RESET}'
+                    tail = f'{YELLOW}RUNNING ({cur_elapsed:0.1f}s){RESET}  {GRAY}{note}{RESET}'
+                else:
+                    icon = f'{DARK_GRAY}○{RESET}'
+                    tail = f'{DARK_GRAY}queued{RESET}'
+                lines.append(render_full_span_row(f'  {icon} {WHITE if st == "running" else GRAY}{lbl:<28}{RESET}  {tail}', inner_w, DARK_GRAY, indent))
 
-        lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=True))
+            # Live Download Progress Meter (bytes, %, MB/s, layers)
+            lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+            if dl_info:
+                cur_b = dl_info['dl_cur']
+                tot_b = dl_info['dl_tot']
+                spd   = dl_info['speed']
+                phase = dl_info['phase']
+                if tot_b > 0:
+                    pct = (cur_b / tot_b) * 100.0
+                    bar = render_progress_bar(pct, width=24)
+                    lines.append(render_full_span_row(
+                        f'{BOLD}{WHITE}Transfer:{RESET} [{bar}] {WHITE}{pct:5.1f}%{RESET}  '
+                        f'{CYAN}{fmt_bytes_precise(cur_b)} / {fmt_bytes_precise(tot_b)}{RESET}  '
+                        f'{YELLOW}@ {fmt_rate(spd)}{RESET}',
+                        inner_w, DARK_GRAY, indent
+                    ))
+                else:
+                    lines.append(render_full_span_row(
+                        f'{BOLD}{WHITE}Transfer:{RESET} {CYAN}{phase}{RESET}  '
+                        f'{GRAY}(waiting for layer byte totals...){RESET}',
+                        inner_w, DARK_GRAY, indent
+                    ))
+                lines.append(render_full_span_row(
+                    f'{GRAY}Layers:   {RESET}{CYAN}{dl_info["n_dl"]} downloading{RESET} {DARK_GRAY}·{RESET} '
+                    f'{YELLOW}{dl_info["n_ext"]} extracting{RESET} {DARK_GRAY}·{RESET} '
+                    f'{GREEN}{dl_info["n_done"]} complete{RESET} {DARK_GRAY}·{RESET} '
+                    f'{GRAY}{dl_info["n_cached"]} cached{RESET}',
+                    inner_w, DARK_GRAY, indent
+                ))
+            else:
+                cmd_disp = ' '.join(steps[cur_idx]['cmd']) if (0 <= cur_idx < len(steps) and steps[cur_idx].get('cmd')) else ''
+                lines.append(render_full_span_row(f'{GRAY}$ {cmd_disp}{RESET}', inner_w, DARK_GRAY, indent))
 
-        buf = ['\033[H']
-        for ln in lines:
-            buf.append(f'{ln}\033[K\r\n')
-        buf.append('\033[J')
-        sys.stdout.write(''.join(buf))
-        sys.stdout.flush()
+            lines.append(render_full_span_row(f'{BOLD}{CYAN}Live Output:{RESET}', inner_w, DARK_GRAY, indent))
+            shown_logs = log_tail[-10:] if log_tail else ['Starting...']
+            for lg in shown_logs:
+                lines.append(render_full_span_row(f'  {GRAY}{lg}{RESET}', inner_w, DARK_GRAY, indent))
+            for _ in range(max(0, 10 - len(shown_logs))):
+                lines.append(render_full_span_row('', inner_w, DARK_GRAY, indent))
+
+            lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=True))
+
+            buf = ['\033[H']
+            for ln in lines:
+                buf.append(f'{ln}\033[K\r\n')
+            buf.append('\033[J')
+            sys.stdout.write(''.join(buf))
+            sys.stdout.flush()
 
     def run_socket_pull(idx: int, step: dict):
         nonlocal total_session_bytes
@@ -1573,26 +1874,38 @@ def run_streaming_steps(steps: list, title: str, layout: dict):
         err_msg    = ''
         last_draw  = 0.0
 
+        state_lock = threading.Lock()
+        pull_done  = threading.Event()
+
         def make_dl_info(now: float):
-            dl_cur = sum(v[0] for v in layers_dl.values())
-            dl_tot = sum(v[1] for v in layers_dl.values())
-            speed_hist.append((now, dl_cur))
-            # Keep 3-second rolling speed window
-            cutoff = now - 3.0
-            while len(speed_hist) > 2 and speed_hist[0][0] < cutoff:
-                speed_hist.pop(0)
-            dt = now - speed_hist[0][0]
-            spd = (dl_cur - speed_hist[0][1]) / dt if dt > 0.25 else (dl_cur / max(0.1, now - t0))
-            n_dl = sum(1 for v in layers_st.values() if v == 'Downloading')
-            n_ext = sum(1 for v in layers_st.values() if v == 'Extracting')
-            n_done = sum(1 for v in layers_st.values() if v in ('Pull complete', 'Download complete', 'Verifying Checksum'))
-            n_cached = sum(1 for v in layers_st.values() if v == 'Already exists')
+            with state_lock:
+                dl_cur = sum(v[0] for v in layers_dl.values())
+                dl_tot = sum(v[1] for v in layers_dl.values())
+                speed_hist.append((now, dl_cur))
+                # Keep 3-second rolling speed window
+                cutoff = now - 3.0
+                while len(speed_hist) > 2 and speed_hist[0][0] < cutoff:
+                    speed_hist.pop(0)
+                dt = now - speed_hist[0][0]
+                spd = (dl_cur - speed_hist[0][1]) / dt if dt > 0.25 else (dl_cur / max(0.1, now - t0))
+                n_dl = sum(1 for v in layers_st.values() if v == 'Downloading')
+                n_ext = sum(1 for v in layers_st.values() if v == 'Extracting')
+                n_done = sum(1 for v in layers_st.values() if v in ('Pull complete', 'Download complete', 'Verifying Checksum'))
+                n_cached = sum(1 for v in layers_st.values() if v == 'Already exists')
+                cur_phase = phase_msg
             return {
                 'dl_cur': dl_cur, 'dl_tot': dl_tot, 'speed': max(0.0, spd),
-                'phase': phase_msg, 'n_dl': n_dl, 'n_ext': n_ext, 'n_done': n_done, 'n_cached': n_cached,
+                'phase': cur_phase, 'n_dl': n_dl, 'n_ext': n_ext, 'n_done': n_done, 'n_cached': n_cached,
             }
 
+        def _pull_ticker():
+            while not pull_done.wait(0.08):
+                now_t = time.time()
+                draw(idx, now_t - t0, make_dl_info(now_t))
+
         draw(idx, 0.0, make_dl_info(t0))
+        ticker = threading.Thread(target=_pull_ticker, daemon=True)
+        ticker.start()
         conn = UnixHTTPConnection(DOCKER_SOCK, timeout=300)
         try:
             conn.request('POST', path, headers=headers)
@@ -1615,48 +1928,57 @@ def run_streaming_steps(steps: list, title: str, layout: dict):
                 try:
                     ev = json.loads(txt)
                 except json.JSONDecodeError:
-                    log_tail.append(txt)
+                    with draw_lock:
+                        log_tail.append(txt)
                     continue
 
                 if ev.get('error') or ev.get('errorDetail'):
                     err_msg = ev.get('error') or (ev.get('errorDetail') or {}).get('message', 'pull error')
-                    log_tail.append(f'ERROR: {err_msg}')
+                    with draw_lock:
+                        log_tail.append(f'ERROR: {err_msg}')
                     break
 
                 lid = ev.get('id', '')
                 st  = ev.get('status', '')
                 pd  = ev.get('progressDetail') or {}
 
-                if lid and st:
-                    layers_st[lid] = st
-                    if st == 'Downloading':
-                        c = int(pd.get('current') or 0)
-                        t = int(pd.get('total') or 0)
-                        prev_c, prev_t = layers_dl.get(lid, (0, 0))
-                        layers_dl[lid] = (max(prev_c, c), max(prev_t, t))
-                        phase_msg = f'Downloading {image_ref}'
-                    elif st in ('Download complete', 'Verifying Checksum', 'Extracting', 'Pull complete'):
-                        prev_c, prev_t = layers_dl.get(lid, (0, 0))
-                        if prev_t > 0:
-                            layers_dl[lid] = (prev_t, prev_t)
-                        if st == 'Extracting':
-                            phase_msg = f'Extracting layers ({lid[:8]})'
-                    elif st == 'Already exists':
-                        log_tail.append(f'{lid[:12]}: Already exists')
-                    elif st not in ('Waiting', 'Downloading', 'Extracting'):
-                        log_tail.append(f'{lid[:12]}: {st}')
-                elif st:
-                    phase_msg = st
-                    log_tail.append(st)
+                with state_lock:
+                    if lid and st:
+                        layers_st[lid] = st
+                        if st == 'Downloading':
+                            c = int(pd.get('current') or 0)
+                            t = int(pd.get('total') or 0)
+                            prev_c, prev_t = layers_dl.get(lid, (0, 0))
+                            layers_dl[lid] = (max(prev_c, c), max(prev_t, t))
+                            phase_msg = f'Downloading {image_ref}'
+                        elif st in ('Download complete', 'Verifying Checksum', 'Extracting', 'Pull complete'):
+                            prev_c, prev_t = layers_dl.get(lid, (0, 0))
+                            if prev_t > 0:
+                                layers_dl[lid] = (prev_t, prev_t)
+                            if st == 'Extracting':
+                                phase_msg = f'Extracting layers ({lid[:8]})'
+                        elif st == 'Already exists':
+                            with draw_lock:
+                                log_tail.append(f'{lid[:12]}: Already exists')
+                        elif st not in ('Waiting', 'Downloading', 'Extracting'):
+                            with draw_lock:
+                                log_tail.append(f'{lid[:12]}: {st}')
+                    elif st:
+                        phase_msg = st
+                        with draw_lock:
+                            log_tail.append(st)
 
-                if len(log_tail) > 80:
-                    log_tail[:] = log_tail[-60:]
+                with draw_lock:
+                    if len(log_tail) > 80:
+                        log_tail[:] = log_tail[-60:]
 
                 now = time.time()
-                if now - last_draw >= 0.12:
+                if now - last_draw >= 0.08:
                     draw(idx, now - t0, make_dl_info(now))
                     last_draw = now
 
+            pull_done.set()
+            ticker.join(timeout=0.5)
             elapsed = time.time() - t0
             final_info = make_dl_info(time.time())
             draw(idx, elapsed, final_info)
@@ -1668,6 +1990,8 @@ def run_streaming_steps(steps: list, title: str, layout: dict):
         except Exception as e:
             return False, str(e), 0, time.time() - t0
         finally:
+            pull_done.set()
+            ticker.join(timeout=0.5)
             try:
                 conn.close()
             except Exception:
@@ -1689,7 +2013,7 @@ def run_streaming_steps(steps: list, title: str, layout: dict):
             partial = ''
             last_draw = 0.0
             while True:
-                rlist, _, _ = select.select([fd_out], [], [], 0.12)
+                rlist, _, _ = select.select([fd_out], [], [], 0.08)
                 if rlist:
                     try:
                         chunk = os.read(fd_out, 4096).decode('utf-8', errors='ignore')
@@ -1708,7 +2032,7 @@ def run_streaming_steps(steps: list, title: str, layout: dict):
                                 if len(log_tail) > 80:
                                     log_tail[:] = log_tail[-60:]
                 now = time.time()
-                if now - last_draw >= 0.15:
+                if now - last_draw >= 0.08:
                     draw(idx, now - t0, None)
                     last_draw = now
                 if proc.poll() is not None:
@@ -1789,6 +2113,15 @@ def run_streaming_steps(steps: list, title: str, layout: dict):
 ################################################################################
 
 def get_service_actions(r: dict) -> list:
+    if not r.get('compose_file'):
+        return [
+            ('pull',         '[p] Pull Upstream Image Only (no restart)'),
+            ('restart',      '[s] Restart Container (docker restart)'),
+            ('toggle_logs',  '[l] Toggle Recent Container Logs (last 20 lines)'),
+            ('toggle_raw',   '[i] Toggle Full OCI Labels & Digests'),
+            ('recheck',      '[r] Re-check This Container Against Upstream'),
+            ('back',         '[b] Back to Overview'),
+        ]
     return [
         ('pull',         '[p] Pull Upstream Image Only (no restart)'),
         ('pull_up',      '[u] Pull & Recreate Container (apply update)'),
@@ -1801,6 +2134,12 @@ def get_service_actions(r: dict) -> list:
 
 
 def get_stack_actions(agg: dict) -> list:
+    if not agg.get('compose_file'):
+        return [
+            ('stack_pull',    f'[p] Pull All Images in {agg["stack"]}/ (no restart)'),
+            ('stack_recheck', f'[r] Re-check All Containers in {agg["stack"]}/ Upstream'),
+            ('back',          '[b] Back to Overview'),
+        ]
     return [
         ('stack_pull',    f'[p] Pull All Images in {agg["stack"]}/ (no restart)'),
         ('stack_update',  f'[u] Smart Update {agg["stack"]}/ (pull all · recreate running only)'),
@@ -1911,6 +2250,7 @@ def build_action_steps_and_meta(act_key: str, target_obj) -> dict:
         pull_key = f'pull:{img}'
 
         if act_key == 'pull':
+            pull_cmd = ['docker', 'compose', '--progress', 'plain', '-f', cf, 'pull', svc] if cf else ['docker', 'pull', img]
             return {
                 'title': f'Pull Upstream Image for {r["id"]}',
                 'risk': f'{GREEN}■ SAFE — Downloads image layers only; running container is NOT touched{RESET}',
@@ -1918,7 +2258,7 @@ def build_action_steps_and_meta(act_key: str, target_obj) -> dict:
                 'info': f'Downloads latest layers for {img} ({sz_note}) with live MB/s & byte progress without restarting {svc}.',
                 'impact': 'Zero downtime. Running container stays on previous image until recreated.',
                 'steps': [{'kind': 'pull', 'key': pull_key, 'label': service_label(r), 'note': sz_note, 'image': img, 'compose_file': cf,
-                           'cmd': ['docker', 'compose', '--progress', 'plain', '-f', cf, 'pull', svc]}],
+                           'cmd': pull_cmd}],
                 'refresh_ids': [r['id']],
             }
         if act_key == 'pull_up':
@@ -1934,6 +2274,18 @@ def build_action_steps_and_meta(act_key: str, target_obj) -> dict:
                     {'kind': 'compose', 'depends_on': pull_key, 'label': f'{service_label(r)} (up -d)', 'note': 'recreating container', 'image': img, 'compose_file': cf,
                      'cmd': ['docker', 'compose', '--progress', 'plain', '-f', cf, 'up', '-d', svc]},
                 ],
+                'refresh_ids': [r['id']],
+            }
+        if not cf:
+            cname = r.get('container_name') or svc
+            return {
+                'title': f'Restart Standalone Container {cname}',
+                'risk': f'{YELLOW}■ CONTAINER RESTART — Brief interruption while container restarts{RESET}',
+                'cmd_str': f'docker restart {cname}',
+                'info': f'Restarts standalone container {cname} in-place (note: recreating with a newly pulled image requires re-running its original docker run command).',
+                'impact': f'Container {cname} restarts (~2-10s).',
+                'steps': [{'kind': 'compose', 'label': service_label(r), 'note': 'restarting container', 'image': img, 'compose_file': '',
+                           'cmd': ['docker', 'restart', cname]}],
                 'refresh_ids': [r['id']],
             }
         return {
@@ -1965,7 +2317,7 @@ def build_action_steps_and_meta(act_key: str, target_obj) -> dict:
                 'kind': 'pull', 'key': f'pull:{img}', 'label': f'{service_label(s)} (pull)',
                 'note': f'~{fmt_bytes_precise(est)}' if est else 'pulling image',
                 'image': img, 'compose_file': cf,
-                'cmd': ['docker', 'compose', '--progress', 'plain', '-f', cf, 'pull', s['service']],
+                'cmd': ['docker', 'compose', '--progress', 'plain', '-f', cf, 'pull', s['service']] if cf else ['docker', 'pull', img],
             })
 
         if act_key == 'stack_pull':
@@ -2007,8 +2359,9 @@ def build_action_steps_and_meta(act_key: str, target_obj) -> dict:
         for r in outdated:
             cf, svc, img = r['compose_file'], r['service'], r['image']
             is_up = (r.get('state_code') == 'up')
-            if is_up: running_cnt += 1
-            else:     stopped_cnt += 1
+            can_recreate = bool(is_up and cf)
+            if can_recreate: running_cnt += 1
+            else:            stopped_cnt += 1
 
             pull_key = f'pull:{img}'
             if r['status_code'] == 'update' and img not in pulled_imgs:
@@ -2020,9 +2373,9 @@ def build_action_steps_and_meta(act_key: str, target_obj) -> dict:
                     'label': f'{service_label(r)} (pull)',
                     'note': f'~{fmt_bytes_precise(est)}' if est else 'pulling update',
                     'image': img, 'compose_file': cf,
-                    'cmd': ['docker', 'compose', '--progress', 'plain', '-f', cf, 'pull', svc],
+                    'cmd': ['docker', 'compose', '--progress', 'plain', '-f', cf, 'pull', svc] if cf else ['docker', 'pull', img],
                 })
-            if act_key == 'update_all_smart' and is_up:
+            if act_key == 'update_all_smart' and can_recreate:
                 steps.append({
                     'kind': 'compose', 'depends_on': pull_key if r['status_code'] == 'update' else None,
                     'label': f'{service_label(r)} (up -d)',
@@ -2160,8 +2513,9 @@ def render_overview_card(
         parts.append(f'{RED}{counts["error"]} error{"s" if counts["error"] != 1 else ""}{RESET}')
 
     filt_tag = f'  {YELLOW}[UPDATES ONLY]{RESET}' if updates_only else ''
+    root_disp = telemetry.get('root_label') or telemetry.get('root_dir') or 'host-wide'
     banner = (
-        f'{BOLD}{WHITE}DOCKER{RESET} {GRAY}— {telemetry["root_dir"]} · '
+        f'{BOLD}{WHITE}DOCKER{RESET} {GRAY}— {root_disp} · '
         f'{len(all_svcs)} services · ' + f' {DARK_GRAY}·{RESET} '.join(parts) + filt_tag
     )
 
@@ -2467,8 +2821,9 @@ def render_focused_service_view(
     lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
 
     ctr_str = f'{ctr["name"]} ({ctr["status"]}' + (f', {ctr["health"]}' if ctr.get('health') else '') + f', started {ctr["started_at"]})' if ctr else 'no container created'
+    cf_disp = r['compose_file'] or '(standalone — docker run)'
     lines.append(render_full_span_row(f'{GRAY}Image:     {RESET}{WHITE}{r["image"]}{RESET}', inner_w, DARK_GRAY, indent))
-    lines.append(render_full_span_row(f'{GRAY}Compose:   {RESET}{GRAY}{r["compose_file"]}{RESET}', inner_w, DARK_GRAY, indent))
+    lines.append(render_full_span_row(f'{GRAY}Compose:   {RESET}{GRAY}{cf_disp}{RESET}', inner_w, DARK_GRAY, indent))
     lines.append(render_full_span_row(f'{GRAY}Container: {RESET}{WHITE}{ctr_str}{RESET}', inner_w, DARK_GRAY, indent))
 
     lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
@@ -2569,7 +2924,7 @@ def render_focused_stack_view(
         f'{DARK_GRAY}│{RESET}  {agg["state_badge"]}  {DARK_GRAY}│{RESET}  {agg["status_badge"]}',
         inner_w, DARK_GRAY, indent
     ))
-    lines.append(render_full_span_row(f'{GRAY}Compose: {agg["compose_file"]}{RESET}', inner_w, DARK_GRAY, indent))
+    lines.append(render_full_span_row(f'{GRAY}Compose: {agg["compose_file"] or "(standalone containers)"}{RESET}', inner_w, DARK_GRAY, indent))
     lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
 
     for s in agg['services']:
@@ -3009,9 +3364,8 @@ def run_interactive(telemetry: dict, updates_only: bool = False, workers: int = 
     signal.signal(signal.SIGINT, sig_handler)
     signal.signal(signal.SIGTERM, sig_handler)
 
-    def draw_busy(msg: str):
-        sys.stdout.write(f'\033[H\033[J\n  {CYAN}{BOLD}■ {msg}{RESET}\r\n')
-        sys.stdout.flush()
+    def run_busy(msg: str, fn, *args, color=None, progress: bool = True, **kwargs):
+        return run_with_spinner(msg, fn, *args, color=color, clear_screen=True, progress=progress, **kwargs)
 
     try:
         sys.stdout.write('\033[?1049h\033[?25l')
@@ -3183,9 +3537,18 @@ def run_interactive(telemetry: dict, updates_only: bool = False, workers: int = 
                 elif key in ('y', 'Y') or (key in ('ENTER', 'SPACE') and checkpoint_btn == 0):
                     meta = build_action_steps_and_meta(focus[1], outdated)
                     ok, msg, fail_recs, _ = run_streaming_steps(meta['steps'], meta['title'], layout)
-                    draw_busy(f'Refreshing status for {len(meta["refresh_ids"])} updated service(s)...')
-                    refresh_services(telemetry, meta['refresh_ids'])
-                    telemetry['hygiene'] = collect_docker_hygiene()
+                    def _refresh_batch(on_progress=None):
+                        def _sub(pct=None, detail=None, done=None, total=None):
+                            if on_progress:
+                                p = int(round((done / total) * 80)) if (done is not None and total) else (int(pct * 0.8) if pct is not None else None)
+                                on_progress(pct=p, detail=detail)
+                        refresh_services(telemetry, meta['refresh_ids'], on_progress=_sub)
+                        if on_progress:
+                            on_progress(pct=85, detail='docker /system/df')
+                        telemetry['hygiene'] = collect_docker_hygiene()
+                        if on_progress:
+                            on_progress(pct=100, detail='done')
+                    run_busy(f'Refreshing {len(meta["refresh_ids"])} updated service(s)', _refresh_batch)
                     status_msg = (ok, msg)
                     last_failures = fail_recs
                     focus = ('failures', None) if fail_recs else None
@@ -3221,12 +3584,20 @@ def run_interactive(telemetry: dict, updates_only: bool = False, workers: int = 
                         meta = build_action_steps_and_meta(l2_act, target_obj)
                     ok, msg, fail_recs, _ = run_streaming_steps(meta['steps'], meta['title'], layout)
                     if focus[0] == 'hygiene':
-                        draw_busy('Refreshing Docker storage & stale telemetry...')
-                        telemetry['hygiene'] = collect_docker_hygiene()
+                        telemetry['hygiene'] = run_busy('Refreshing Docker storage', collect_docker_hygiene)
                     else:
-                        draw_busy('Refreshing container & upstream status...')
-                        refresh_services(telemetry, meta['refresh_ids'])
-                        telemetry['hygiene'] = collect_docker_hygiene()
+                        def _refresh_l2(on_progress=None):
+                            def _sub(pct=None, detail=None, done=None, total=None):
+                                if on_progress:
+                                    p = int(round((done / total) * 80)) if (done is not None and total) else (int(pct * 0.8) if pct is not None else None)
+                                    on_progress(pct=p, detail=detail)
+                            refresh_services(telemetry, meta['refresh_ids'], on_progress=_sub)
+                            if on_progress:
+                                on_progress(pct=85, detail='docker /system/df')
+                            telemetry['hygiene'] = collect_docker_hygiene()
+                            if on_progress:
+                                on_progress(pct=100, detail='done')
+                        run_busy('Refreshing container & upstream status', _refresh_l2)
                     status_msg = (ok, msg)
                     last_failures = fail_recs
                     l2_act = None
@@ -3253,7 +3624,10 @@ def run_interactive(telemetry: dict, updates_only: bool = False, workers: int = 
                     sub_idx = (sub_idx + 1) % len(actions)
                 elif key in ('p', 'u', 's', 'l', 'i', 'r', 'ENTER', 'SPACE', 'RIGHT'):
                     hmap = {'p': 'pull', 'u': 'pull_up', 's': 'restart', 'l': 'toggle_logs', 'i': 'toggle_raw', 'r': 'recheck'}
+                    valid_acts = {a[0] for a in actions}
                     act_k = hmap[key] if key in hmap else actions[sub_idx][0]
+                    if act_k not in valid_acts:
+                        continue
                     if act_k == 'back':
                         focus = None; show_logs = False; show_raw = False; status_msg = None; scroll_offset = 0
                     elif act_k == 'toggle_logs':
@@ -3261,8 +3635,7 @@ def run_interactive(telemetry: dict, updates_only: bool = False, workers: int = 
                     elif act_k == 'toggle_raw':
                         show_raw = not show_raw
                     elif act_k == 'recheck':
-                        draw_busy(f'Re-checking {focus[1]} against upstream registry...')
-                        refresh_services(telemetry, [focus[1]])
+                        run_busy(f'Re-checking {focus[1]}', refresh_services, telemetry, [focus[1]])
                         status_msg = (True, f'Refreshed upstream status for {focus[1]}.')
                     else:
                         l2_act = act_k; checkpoint_btn = 2; show_action_info = True
@@ -3279,12 +3652,14 @@ def run_interactive(telemetry: dict, updates_only: bool = False, workers: int = 
                     sub_idx = (sub_idx + 1) % len(actions)
                 elif key in ('p', 'u', 'r', 'ENTER', 'SPACE', 'RIGHT'):
                     hmap = {'p': 'stack_pull', 'u': 'stack_update', 'r': 'stack_recheck'}
+                    valid_acts = {a[0] for a in actions}
                     act_k = hmap[key] if key in hmap else actions[sub_idx][0]
+                    if act_k not in valid_acts:
+                        continue
                     if act_k == 'back':
                         focus = None; status_msg = None; scroll_offset = 0
                     elif act_k == 'stack_recheck':
-                        draw_busy(f'Re-checking all services in {focus[1]}/...')
-                        refresh_services(telemetry, [s['id'] for s in agg['services']])
+                        run_busy(f'Re-checking {focus[1]}/', refresh_services, telemetry, [s['id'] for s in agg['services']])
                         status_msg = (True, f'Refreshed upstream status for {focus[1]}/.')
                     else:
                         l2_act = act_k; checkpoint_btn = 2; show_action_info = True
@@ -3312,8 +3687,7 @@ def run_interactive(telemetry: dict, updates_only: bool = False, workers: int = 
                     if act_k == 'back':
                         focus = None; status_msg = None; scroll_offset = 0
                     elif act_k == 'hygiene_refresh':
-                        draw_busy('Refreshing Docker storage & stale telemetry...')
-                        telemetry['hygiene'] = collect_docker_hygiene()
+                        telemetry['hygiene'] = run_busy('Refreshing Docker storage', collect_docker_hygiene)
                         status_msg = (True, 'Refreshed Docker storage telemetry.')
                     else:
                         l2_act = act_k; checkpoint_btn = 2; show_action_info = True
@@ -3351,8 +3725,13 @@ def run_interactive(telemetry: dict, updates_only: bool = False, workers: int = 
                 focus = ('hygiene', None)
                 sub_idx = 0; l2_act = None; status_msg = None; scroll_offset = 0
             elif key in ('r', 'R'):
-                draw_busy(f'Rescanning {len(telemetry["services"])} services against upstream registries...')
-                telemetry = collect_all(telemetry['root_dir'], workers=workers)
+                telemetry = run_busy(
+                    f'Rescanning {len(telemetry["services"])} services',
+                    collect_all,
+                    telemetry.get('root_dir'),
+                    workers=workers,
+                    host_wide=bool(telemetry.get('host_wide')),
+                )
                 status_msg = (True, f'Rescanned {len(telemetry["services"])} services.')
             elif entries and 0 <= cursor_idx < len(entries):
                 etype, eobj, _ = entries[cursor_idx]
@@ -3397,7 +3776,8 @@ def main():
         prog='dockver',
         description='Docker Compose Local vs Upstream Version Checker (ncrush UIUX TUI/CLI)',
     )
-    parser.add_argument('path', nargs='?', default='.', help='Docker stacks root directory (default: current directory)')
+    parser.add_argument('path', nargs='?', default=None, help='Docker stacks directory (omit to auto-discover current dir or host-wide)')
+    parser.add_argument('-A', '--all', dest='all_host', action='store_true', help='Discover all Docker stacks & containers host-wide regardless of current directory')
     parser.add_argument('-s', '--static', action='store_true', help='Print static table and exit (auto-enabled when piped)')
     parser.add_argument('-u', '--updates-only', action='store_true', help='Only show services with updates/restarts/errors')
     parser.add_argument('--hygiene', action='store_true', help='Inspect Docker storage, stale images, volumes, and build cache only')
@@ -3410,32 +3790,55 @@ def main():
         apply_ncrush_theme()
 
     if args.hygiene:
-        hyg = collect_docker_hygiene()
+        hyg = run_with_spinner(
+            'Scanning Docker storage',
+            collect_docker_hygiene,
+            clear_screen=False,
+            enabled=not args.json,
+            progress=True,
+        )
         if args.json:
             print(json.dumps(hyg, indent=2))
             return
         render_hygiene_static(hyg)
         return
 
-    root_dir = Path(args.path).resolve()
-    if not root_dir.is_dir():
-        print(f'{RED}ERROR: Directory not found: {root_dir}{RESET}', file=sys.stderr)
-        sys.exit(1)
+    if args.all_host:
+        host_wide = True
+        root_dir = None
+    elif args.path is not None:
+        root_dir = Path(args.path).resolve()
+        if not root_dir.is_dir():
+            print(f'{RED}ERROR: Directory not found: {root_dir}{RESET}', file=sys.stderr)
+            sys.exit(1)
+        host_wide = False
+    else:
+        cwd = Path.cwd().resolve()
+        if has_local_compose(cwd):
+            root_dir = cwd
+            host_wide = False
+        else:
+            root_dir = None
+            host_wide = True
 
     static_mode = args.static or args.json or not sys.stdin.isatty() or not sys.stdout.isatty()
 
-    if not args.json and sys.stdout.isatty():
-        sys.stdout.write(f'\n  {CYAN}Scanning Docker stacks & upstream registries...{RESET}\r')
-        sys.stdout.flush()
-
-    telemetry = collect_all(root_dir, workers=args.workers)
-
-    if sys.stdout.isatty() and not args.json:
-        sys.stdout.write('\033[2K\r')
-        sys.stdout.flush()
+    telemetry = run_with_spinner(
+        'Scanning Docker stacks',
+        collect_all,
+        root_dir,
+        workers=args.workers,
+        host_wide=host_wide,
+        clear_screen=False,
+        enabled=not args.json,
+        progress=True,
+    )
 
     if not telemetry['services']:
-        print(f'{YELLOW}No compose files found in {root_dir}{RESET}', file=sys.stderr)
+        if host_wide:
+            print(f'{YELLOW}No Docker containers or compose stacks found on this host.{RESET}', file=sys.stderr)
+        else:
+            print(f'{YELLOW}No compose files found in {root_dir}{RESET}', file=sys.stderr)
         sys.exit(1)
 
     if args.json:

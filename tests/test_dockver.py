@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -104,6 +105,72 @@ class TestComposeDiscovery(unittest.TestCase):
             items = dockver.discover_services(root)
             self.assertEqual(len(items), 1)
             self.assertIsNotNone(items[0]["parse_error"])
+
+    def test_discover_host_services_compose_siblings_and_standalone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "docker"
+            active = root / "jellyfin"
+            down_sibling = root / "homeassistant"
+            active.mkdir(parents=True)
+            down_sibling.mkdir(parents=True)
+            (active / "docker-compose.yml").write_text(
+                "services:\n  jellyfin:\n    image: lscr.io/linuxserver/jellyfin:latest\n    container_name: jellyfin\n",
+                encoding="utf-8",
+            )
+            (down_sibling / "compose.yaml").write_text(
+                "services:\n  homeassistant:\n    image: ghcr.io/home-assistant/home-assistant:stable\n",
+                encoding="utf-8",
+            )
+            c_comp = {
+                "id": "aaa111222333",
+                "name": "jellyfin",
+                "running": True,
+                "status": "running",
+                "health": "",
+                "started_at": "2026-12-01",
+                "image_id": "sha256:1",
+                "config_image": "lscr.io/linuxserver/jellyfin:latest",
+                "compose_project": "jellyfin",
+                "compose_service": "jellyfin",
+                "compose_working_dir": str(active),
+                "compose_config_files": str(active / "docker-compose.yml"),
+            }
+            c_standalone = {
+                "id": "bbb444555666",
+                "name": "ad-hoc-redis",
+                "running": True,
+                "status": "running",
+                "health": "",
+                "started_at": "2026-12-02",
+                "image_id": "sha256:2",
+                "config_image": "redis:7-alpine",
+                "compose_project": "",
+                "compose_service": "",
+                "compose_working_dir": "",
+                "compose_config_files": "",
+            }
+            containers = {
+                "by_name": {"jellyfin": c_comp, "ad-hoc-redis": c_standalone},
+                "by_compose": {("jellyfin", "jellyfin"): c_comp},
+                "all": [c_comp, c_standalone],
+            }
+            items, roots = dockver.discover_host_services(containers, include_siblings=True)
+            ids = {it["id"] for it in items}
+            self.assertEqual(ids, {"jellyfin/jellyfin", "homeassistant/homeassistant", "(standalone)/ad-hoc-redis"})
+            self.assertEqual(roots, [root.resolve()])
+            # Standalone container must omit compose pull_up and use docker restart/pull
+            sa = next(it for it in items if it["standalone"])
+            sa_actions = [k for k, _ in dockver.get_service_actions(sa)]
+            self.assertIn("pull", sa_actions)
+            self.assertIn("restart", sa_actions)
+            self.assertNotIn("pull_up", sa_actions)
+            rst_meta = dockver.build_action_steps_and_meta("restart", sa)
+            self.assertEqual(rst_meta["steps"][0]["cmd"], ["docker", "restart", "ad-hoc-redis"])
+            sa_upd = make_mock_service(stack="(standalone)", service="ad-hoc-redis", image="redis:7-alpine", state_code="up")
+            sa_upd["compose_file"] = ""
+            batch = dockver.build_action_steps_and_meta("update_all_smart", [sa_upd])
+            self.assertEqual([st["kind"] for st in batch["steps"]], ["pull"])
+            self.assertEqual(batch["steps"][0]["cmd"], ["docker", "pull", "redis:7-alpine"])
 
 
 class TestRegistryParsing(unittest.TestCase):
@@ -390,12 +457,47 @@ class TestCLI(unittest.TestCase):
         self.assertIn("in ", msg)
 
         plain = dockver.ANSI_RE.sub("", buf.getvalue())
+        self.assertTrue(any(f in plain for f in dockver.SPINNER_FRAMES), f"Expected Braille spinner in output:\n{plain}")
         step1_times = [float(m) for m in re.findall(r"Step 1/2 · (\d+\.\d)s\]", plain)]
         step2_times = [float(m) for m in re.findall(r"Step 2/2 · (\d+\.\d)s\]", plain)]
         self.assertTrue(step1_times and step2_times, f"Missing step timer headers in output:\n{plain}")
         # Header elapsed time at Step 2 start must NEVER reset below Step 1's elapsed time
         self.assertGreaterEqual(step2_times[0], max(step1_times) - 0.1)
         self.assertGreaterEqual(step2_times[-1], 0.5)
+
+    def test_braille_spinner_frames_and_runner(self):
+        self.assertEqual(dockver.SPINNER_FRAMES, ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"))
+        for ch in dockver.SPINNER_FRAMES:
+            self.assertEqual(dockver.char_width(ch), 1)
+        self.assertEqual(dockver.run_with_spinner("Test...", lambda x: x * 2, 21, enabled=False), 42)
+        with self.assertRaises(RuntimeError):
+            dockver.run_with_spinner("Fail...", lambda: (_ for _ in ()).throw(RuntimeError("err")), enabled=False)
+
+        class _FakeTTY(io.StringIO):
+            def isatty(self):
+                return True
+
+        def _work(on_progress=None):
+            if on_progress:
+                on_progress(pct=40, detail='jellyfin (4/10)')
+            time.sleep(0.18)
+            return "done"
+
+        fake = _FakeTTY()
+        orig_stdout = sys.stdout
+        try:
+            sys.stdout = fake
+            val = dockver.run_with_spinner("Scanning Docker stacks", _work, clear_screen=False, progress=True)
+        finally:
+            sys.stdout = orig_stdout
+        self.assertEqual(val, "done")
+        out = fake.getvalue()
+        plain = dockver.ANSI_RE.sub("", out)
+        self.assertIn("⠋", out)
+        self.assertIn("⠙", out)
+        self.assertIn("40%", plain)
+        self.assertIn("jellyfin (4/10)", plain)
+        self.assertIn("\033[2K\r\033[?25h", out)
 
     def test_empty_dir_pty_clears_scanning_banner(self):
         with tempfile.TemporaryDirectory() as tmp:
