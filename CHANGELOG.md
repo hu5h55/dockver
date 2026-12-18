@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.0] - 2026-12-18
+
+### Added
+- **`ncrush` UI/UX Standard Adoption**:
+  - Added automatic light/dark terminal background detection via live OSC 11 queries (`\033]11;?\007` on `stderr`/`/dev/tty`, with `COLORFGBG` fallback) and switched primary text to native terminal foreground (`\033[39m`) so `dockver` renders cleanly on both white and dark terminals without a theme selector.
+  - Embedded the signature border-toned `⬡`/`⬢` marker in the bottom-right border (`╰───⬡─╯`) of every view (overview, focused service/stack, batch update checkpoint, hygiene view, failure report, and live pull view), pulsing smoothly at ~16 fps via surgical 1-cell ANSI updates (`read_key_pulsed`) in interactive mode and rendering subtly static in `-s`/piped mode.
+  - Expanded unit test suite (`tests/test_dockver.py`) to 18 tests covering OSC 11 luminance parsing, light/dark palette switching, border-toned pulse bounds, and exact `⬡`/`⬢` coordinates across widths `84`, `108`, and `140`.
+
+---
+
+## [2.4.1] - 2026-12-12
+
+### Fixed
+- **Cumulative Live Execution Timer**: The top execution header (`[Step X/Y · <elapsed>]`) now tracks cumulative wall-clock duration across the entire multi-step update run (formatting `Xm YY.Zs` once >= 60s) instead of resetting to `0.0s` after each step, while each individual active step row continues to show its own per-step `RUNNING (X.Xs)` duration. Completion summaries also report total elapsed time.
+- **Empty-Directory Error Message Overwrite**: Cleared the `\r`-terminated `Scanning Docker stacks & upstream registries...` TTY status line (`\033[2K\r`) before exiting when no compose files are found, preventing leftover `registries...` characters from appending onto `No compose files found in <dir>`.
+
+---
+
+## [2.4.0] - 2026-12-04
+
+### Added
+- **Docker Storage & Stale Image/Volume/Cache Hygiene**:
+  - Queries Docker Engine `GET /system/df` over `/var/run/docker.sock` concurrently during scans (with automatic timeout fallback skipping slow volume scans so startup never hangs).
+  - **Level 0 Overview**: Added selectable `[c] Storage & Cleanup` action bar (hotkey `c`) with total disk usage, reclaimable bytes, dangling/unused image counts, and a 2-row storage preview strip; added a compact storage hygiene footer row to static mode (`-s`).
+  - **Level 1 Focused Storage & Cleanup View**: Displays resource breakdown (Images, Volumes, Build Cache, Containers), lists dangling `<none>` and unused tagged images (sorted by unique reclaimable size), spotlights largest local volumes on `/` (flagging >= 10 GB or unattached volumes), and provides guarded cleanup actions (`d` dangling images, `i` all unused images, `b` build cache, `x` safe combo cleanup, `v` unattached volumes, `r` refresh) routed through Level 2 Action Checkpoints and live streaming execution.
+  - **Standalone CLI Flag (`--hygiene`)**: Run `dockver --hygiene` (or `dockver --hygiene --json`) for instant storage and stale-image auditing without scanning upstream registries.
+
+---
+
 ## [2.3.0] - 2026-11-30
 
 ### Added

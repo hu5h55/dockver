@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 ################################################################################
-# dockver — Docker Compose Local vs Upstream Version TUI/CLI (mdamn Edition)
-# Version: 2.3.0
+# dockver — Docker Compose Local vs Upstream Version TUI/CLI (ncrush UIUX)
+# Version: 2.5.0
 ################################################################################
 
-VERSION = "2.3.0"
+VERSION = "2.5.0"
 
 import argparse
 import base64
 import http.client
 import json
+import math
 import os
 import platform
 import re
@@ -39,22 +40,131 @@ except ImportError:
     sys.exit(1)
 
 ################################################################################
-# Colors & Styling (matched to mdamn.py)
+# Colors & Styling (ncrush adaptive dark/light palette — zero theme selector)
 ################################################################################
 
-RED       = '\033[38;5;203m'
-GREEN     = '\033[38;5;150m'
-YELLOW    = '\033[38;5;221m'
-BLUE      = '\033[38;5;111m'
-CYAN      = '\033[38;5;117m'
-MAGENTA   = '\033[38;5;183m'
-GRAY      = '\033[38;5;245m'
-DARK_GRAY = '\033[38;5;238m'
-WHITE     = '\033[38;5;255m'
-BG_SEL    = '\033[48;5;236m'
+THEME_DARK = {
+    'RED':       '\033[38;5;203m',
+    'GREEN':     '\033[38;5;150m',
+    'YELLOW':    '\033[38;5;221m',
+    'BLUE':      '\033[38;5;111m',
+    'CYAN':      '\033[38;5;117m',
+    'MAGENTA':   '\033[38;5;183m',
+    'GRAY':      '\033[38;5;245m',
+    'DARK_GRAY': '\033[38;5;238m',
+    'WHITE':     '\033[39m',
+    'BG_SEL':    '\033[48;5;236m',
+    'SIG_LO':    28,
+    'SIG_HI':    78,
+}
+THEME_LIGHT = {
+    'RED':       '\033[38;5;160m',
+    'GREEN':     '\033[38;5;28m',
+    'YELLOW':    '\033[38;5;136m',
+    'BLUE':      '\033[38;5;25m',
+    'CYAN':      '\033[38;5;31m',
+    'MAGENTA':   '\033[38;5;127m',
+    'GRAY':      '\033[38;5;242m',
+    'DARK_GRAY': '\033[38;5;250m',
+    'WHITE':     '\033[39m',
+    'BG_SEL':    '\033[48;5;254m',
+    'SIG_LO':    232,
+    'SIG_HI':    168,
+}
+
+RED = GREEN = YELLOW = BLUE = CYAN = MAGENTA = GRAY = DARK_GRAY = WHITE = BG_SEL = ''
+SIG_LO, SIG_HI = 28, 78
 BOLD      = '\033[1m'
 DIM       = '\033[2m'
 RESET     = '\033[0m'
+
+
+def _parse_osc11_lum(resp: str):
+    m = re.search(r'rgb:([0-9a-fA-F]+)/([0-9a-fA-F]+)/([0-9a-fA-F]+)', resp)
+    if not m:
+        return None
+    r, g, b = (int(ch, 16) / max(1, (16 ** len(ch)) - 1) for ch in m.groups())
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def detect_terminal_theme(timeout: float = 0.12) -> str:
+    """Auto-detect light vs dark terminal via live OSC 11 query with COLORFGBG fallback."""
+    if os.environ.get('TERM', '') not in ('', 'dumb'):
+        in_fd = out_fd = None
+        close_fd = False
+        try:
+            if sys.stdin.isatty() and sys.stderr.isatty():
+                in_fd, out_fd = sys.stdin.fileno(), sys.stderr.fileno()
+            else:
+                in_fd = out_fd = os.open('/dev/tty', os.O_RDWR | os.O_NOCTTY)
+                close_fd = True
+        except OSError:
+            in_fd = None
+
+        if in_fd is not None:
+            old = None
+            try:
+                old = termios.tcgetattr(in_fd)
+                new = termios.tcgetattr(in_fd)
+                new[3] &= ~(termios.ECHO | termios.ICANON)
+                new[6][termios.VMIN] = 0
+                new[6][termios.VTIME] = 0
+                termios.tcsetattr(in_fd, termios.TCSANOW, new)
+                os.write(out_fd, b'\033]11;?\007')
+                buf = bytearray()
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    rem = deadline - time.monotonic()
+                    if not select.select([in_fd], [], [], min(0.02, max(0.001, rem)))[0]:
+                        if buf and (b'\007' in buf or b'\033\\' in buf):
+                            break
+                        continue
+                    chunk = os.read(in_fd, 256)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if b'\007' in buf or b'\033\\' in buf:
+                        break
+                lum = _parse_osc11_lum(buf.decode('ascii', errors='ignore'))
+                if lum is not None:
+                    return 'light' if lum >= 0.5 else 'dark'
+            except Exception:
+                pass
+            finally:
+                if old is not None:
+                    try:
+                        termios.tcsetattr(in_fd, termios.TCSANOW, old)
+                    except Exception:
+                        pass
+                if close_fd:
+                    try:
+                        os.close(in_fd)
+                    except OSError:
+                        pass
+
+    fgbg = os.environ.get('COLORFGBG', '')
+    if ';' in fgbg:
+        try:
+            bg = int(fgbg.rsplit(';', 1)[-1])
+            if bg in (7, 15) or (244 <= bg <= 255):
+                return 'light'
+        except ValueError:
+            pass
+    return 'dark'
+
+
+def apply_ncrush_theme(mode: str = None) -> str:
+    global RED, GREEN, YELLOW, BLUE, CYAN, MAGENTA, GRAY, DARK_GRAY, WHITE, BG_SEL, SIG_LO, SIG_HI
+    chosen = mode if mode in ('dark', 'light') else detect_terminal_theme()
+    pal = THEME_LIGHT if chosen == 'light' else THEME_DARK
+    RED, GREEN, YELLOW = pal['RED'], pal['GREEN'], pal['YELLOW']
+    BLUE, CYAN, MAGENTA = pal['BLUE'], pal['CYAN'], pal['MAGENTA']
+    GRAY, DARK_GRAY, WHITE, BG_SEL = pal['GRAY'], pal['DARK_GRAY'], pal['WHITE'], pal['BG_SEL']
+    SIG_LO, SIG_HI = pal['SIG_LO'], pal['SIG_HI']
+    return chosen
+
+
+apply_ncrush_theme('dark')
 
 ANSI_RE = re.compile(r'\x1b\[[0-9;]*[a-zA-Z]')
 COMPOSE_CANDIDATES = ('compose.yaml', 'compose.yml', 'docker-compose.yml', 'docker-compose.yaml')
@@ -131,7 +241,20 @@ def pad_cell(s: str, width: int, align: str = 'left', bg: str = '') -> str:
     return f'{bg}{s}{" " * pad}{RESET if bg else ""}'
 
 
-def render_junction_line(left_widths, right_widths, left_ch, right_ch, fill_ch='─', col=DARK_GRAY, indent='  '):
+def ncrush_sig(t: float = None, animated: bool = True) -> str:
+    """Signature ncrush bottom-right ⬡/⬢ marker (border-toned nhex.c sigmoid pulse)."""
+    if not animated:
+        return f'{DARK_GRAY}⬡{RESET}'
+    if t is None:
+        t = -time.monotonic() * 3.0
+    s = math.sin(t)
+    v = max(0, min(255, int(SIG_LO + (SIG_HI - SIG_LO) / (1.0 + math.exp(-5.0 * s)))))
+    return f'\033[38;2;{v};{v};{v}m{"⬢" if s > 0 else "⬡"}{RESET}'
+
+
+def render_junction_line(left_widths, right_widths, left_ch, right_ch, fill_ch='─', col=None, indent='  ', sig: bool = False, sig_animated: bool = False):
+    if col is None:
+        col = DARK_GRAY
     top_cuts = set()
     pos = 0
     for w in left_widths[:-1]:
@@ -164,16 +287,35 @@ def render_junction_line(left_widths, right_widths, left_ch, right_ch, fill_ch='
             chars.append('┬')
         else:
             chars.append(fill_ch)
-    return f'{indent}{col}{left_ch}{"".join(chars)}{right_ch}{RESET}'
+    if sig and len(chars) >= 3 and chars[-2] == fill_ch:
+        body = f'{"".join(chars[:-2])}{RESET}{ncrush_sig(animated=sig_animated)}{col}{chars[-1]}'
+    else:
+        body = ''.join(chars)
+    return f'{indent}{col}{left_ch}{body}{right_ch}{RESET}'
 
 
-def render_full_span_row(text: str, total_inner_w: int, col=DARK_GRAY, indent='  ', bg: str = '') -> str:
+def find_ncrush_marker(visible_lines: list):
+    """Return 1-based (row, col) of the last visible ⬡/⬢ border marker, or None."""
+    for r_idx in range(len(visible_lines) - 1, -1, -1):
+        plain = ANSI_RE.sub('', visible_lines[r_idx])
+        for ch in ('⬡', '⬢'):
+            pos = plain.rfind(ch)
+            if pos != -1:
+                return (r_idx + 1, sum(char_width(c) for c in plain[:pos]) + 1)
+    return None
+
+
+def render_full_span_row(text: str, total_inner_w: int, col=None, indent='  ', bg: str = '') -> str:
+    if col is None:
+        col = DARK_GRAY
     content_w = max(0, total_inner_w - 2)
     padded = pad_cell(text, content_w, 'left', bg=bg)
     return f'{indent}{col}│{RESET}{bg} {padded} {RESET if bg else ""}{col}│{RESET}'
 
 
-def render_grid_row(cells, widths, aligns=None, col=DARK_GRAY, indent='  ', selected: bool = False) -> str:
+def render_grid_row(cells, widths, aligns=None, col=None, indent='  ', selected: bool = False) -> str:
+    if col is None:
+        col = DARK_GRAY
     if aligns is None:
         aligns = ['left'] * len(cells)
     bg = BG_SEL if selected else ''
@@ -689,6 +831,225 @@ def check_item(item: dict, containers: dict, plat: str, upstream_cache: dict = N
     return res
 
 
+################################################################################
+# Docker Storage & Stale Image/Volume/Cache Hygiene (via /var/run/docker.sock)
+################################################################################
+
+def _fmt_epoch_date(ts) -> str:
+    try:
+        v = int(ts)
+        if v > 0:
+            return datetime.fromtimestamp(v).strftime('%Y-%m-%d')
+    except Exception:
+        pass
+    return '-'
+
+
+def parse_docker_df(data: dict, volumes_skipped: bool = False) -> dict:
+    """Parse Docker Engine GET /system/df payload (modern ImageUsage or legacy keys)."""
+    if not isinstance(data, dict):
+        return {'ok': False, 'error': 'Invalid Docker /system/df response'}
+
+    img_usage = data.get('ImageUsage') or {}
+    raw_imgs = img_usage.get('Items') if isinstance(img_usage.get('Items'), list) else (data.get('Images') or [])
+
+    dangling_images = []
+    unused_images = []
+    img_active = 0
+    img_sum_size = 0
+    dangling_bytes = 0
+    unused_bytes = 0
+
+    for im in raw_imgs:
+        ctrs = int(im.get('Containers') or 0)
+        sz = max(0, int(im.get('Size') or 0))
+        sh = int(im.get('SharedSize') or 0)
+        uniq = max(0, sz - max(0, sh)) if sh >= 0 else sz
+        if ctrs > 0:
+            img_active += 1
+        img_sum_size += uniq
+
+        tags = [t for t in (im.get('RepoTags') or []) if t and t != '<none>:<none>']
+        raw_id = str(im.get('Id') or '')
+        sid = short_sha(raw_id, 12)
+        created = _fmt_epoch_date(im.get('Created'))
+
+        if ctrs == 0:
+            rec = {
+                'id': raw_id,
+                'short_id': sid,
+                'tag': tags[0] if tags else '<none>:<none>',
+                'tags': tags,
+                'size': sz,
+                'unique_size': uniq,
+                'created': created,
+                'dangling': (len(tags) == 0),
+            }
+            if not tags:
+                dangling_images.append(rec)
+                dangling_bytes += uniq
+            else:
+                unused_images.append(rec)
+                unused_bytes += uniq
+
+    dangling_images.sort(key=lambda x: x['unique_size'], reverse=True)
+    unused_images.sort(key=lambda x: x['unique_size'], reverse=True)
+
+    images_total = int(img_usage.get('TotalCount')) if img_usage.get('TotalCount') is not None else len(raw_imgs)
+    images_active = int(img_usage.get('ActiveCount')) if img_usage.get('ActiveCount') is not None else img_active
+    images_size = int(
+        img_usage.get('TotalSize')
+        if img_usage.get('TotalSize') is not None
+        else (data.get('LayersSize') if data.get('LayersSize') is not None else img_sum_size)
+    )
+    images_reclaimable = (
+        int(img_usage.get('Reclaimable'))
+        if img_usage.get('Reclaimable') is not None
+        else (dangling_bytes + unused_bytes)
+    )
+
+    # Containers
+    ctr_usage = data.get('ContainerUsage') or {}
+    raw_ctrs = ctr_usage.get('Items') if isinstance(ctr_usage.get('Items'), list) else (data.get('Containers') or [])
+    ctrs_running = 0
+    ctrs_stopped = 0
+    ctrs_rw_calc = 0
+    ctrs_rec_calc = 0
+    for c in raw_ctrs:
+        st = str(c.get('State') or '').lower()
+        rw = max(0, int(c.get('SizeRw') or 0))
+        ctrs_rw_calc += rw
+        if st == 'running':
+            ctrs_running += 1
+        else:
+            ctrs_stopped += 1
+            ctrs_rec_calc += rw
+
+    containers_total = int(ctr_usage.get('TotalCount')) if ctr_usage.get('TotalCount') is not None else len(raw_ctrs)
+    containers_rw_size = int(ctr_usage.get('TotalSize')) if ctr_usage.get('TotalSize') is not None else ctrs_rw_calc
+    containers_reclaimable = int(ctr_usage.get('Reclaimable')) if ctr_usage.get('Reclaimable') is not None else ctrs_rec_calc
+
+    # Volumes
+    vol_usage = data.get('VolumeUsage') or {}
+    raw_vols = vol_usage.get('Items') if isinstance(vol_usage.get('Items'), list) else (data.get('Volumes') or [])
+    vol_list = []
+    unused_vols = []
+    vol_active_calc = 0
+    vol_size_calc = 0
+    vol_rec_calc = 0
+    for v in raw_vols:
+        ud = v.get('UsageData') or {}
+        vsz = max(0, int(ud.get('Size') or 0))
+        refs = int(ud.get('RefCount') or 0)
+        labels = v.get('Labels') or {}
+        anon = 'com.docker.volume.anonymous' in labels
+        vrec = {
+            'name': str(v.get('Name') or ''),
+            'size': vsz,
+            'links': refs,
+            'anonymous': anon,
+        }
+        vol_list.append(vrec)
+        vol_size_calc += vsz
+        if refs > 0:
+            vol_active_calc += 1
+        else:
+            unused_vols.append(vrec)
+            vol_rec_calc += vsz
+
+    vol_list.sort(key=lambda x: x['size'], reverse=True)
+    unused_vols.sort(key=lambda x: x['size'], reverse=True)
+
+    volumes_total = int(vol_usage.get('TotalCount')) if vol_usage.get('TotalCount') is not None else len(raw_vols)
+    volumes_active = int(vol_usage.get('ActiveCount')) if vol_usage.get('ActiveCount') is not None else vol_active_calc
+    volumes_size = int(vol_usage.get('TotalSize')) if vol_usage.get('TotalSize') is not None else vol_size_calc
+    volumes_reclaimable = int(vol_usage.get('Reclaimable')) if vol_usage.get('Reclaimable') is not None else vol_rec_calc
+
+    # Build cache
+    bc_usage = data.get('BuildCacheUsage') or {}
+    raw_bc = bc_usage.get('Items') if isinstance(bc_usage.get('Items'), list) else (data.get('BuildCache') or [])
+    bc_size_calc = 0
+    bc_rec_calc = 0
+    for b in raw_bc:
+        bsz = max(0, int(b.get('Size') or 0))
+        bc_size_calc += bsz
+        if not b.get('InUse'):
+            bc_rec_calc += bsz
+
+    build_cache_total = int(bc_usage.get('TotalCount')) if bc_usage.get('TotalCount') is not None else len(raw_bc)
+    build_cache_size = int(bc_usage.get('TotalSize')) if bc_usage.get('TotalSize') is not None else bc_size_calc
+    build_cache_reclaimable = int(bc_usage.get('Reclaimable')) if bc_usage.get('Reclaimable') is not None else bc_rec_calc
+
+    total_disk = images_size + volumes_size + build_cache_size + containers_rw_size
+    total_reclaimable = images_reclaimable + volumes_reclaimable + build_cache_reclaimable + containers_reclaimable
+    safe_reclaimable = dangling_bytes + build_cache_reclaimable
+
+    return {
+        'ok': True,
+        'error': '',
+        'volumes_skipped': volumes_skipped,
+        'images_total': images_total,
+        'images_active': images_active,
+        'images_size': images_size,
+        'images_reclaimable': images_reclaimable,
+        'dangling_images': dangling_images,
+        'unused_images': unused_images,
+        'dangling_bytes': dangling_bytes,
+        'unused_bytes': unused_bytes,
+        'volumes_total': volumes_total,
+        'volumes_active': volumes_active,
+        'volumes_unused': len(unused_vols),
+        'volumes_size': volumes_size,
+        'volumes_reclaimable': volumes_reclaimable,
+        'top_volumes': vol_list[:6],
+        'unused_volumes': unused_vols,
+        'build_cache_total': build_cache_total,
+        'build_cache_size': build_cache_size,
+        'build_cache_reclaimable': build_cache_reclaimable,
+        'containers_total': containers_total,
+        'containers_running': ctrs_running,
+        'containers_stopped': ctrs_stopped,
+        'containers_rw_size': containers_rw_size,
+        'containers_reclaimable': containers_reclaimable,
+        'total_disk_bytes': total_disk,
+        'total_reclaimable_bytes': total_reclaimable,
+        'safe_reclaimable_bytes': safe_reclaimable,
+    }
+
+
+def collect_docker_hygiene(timeout: float = 15.0) -> dict:
+    """Query Docker Engine /system/df over unix socket with fast fallback if volume scan times out."""
+    if not os.access(DOCKER_SOCK, os.R_OK):
+        return {'ok': False, 'error': f'Cannot access {DOCKER_SOCK}'}
+
+    def _query(path: str, t: float):
+        conn = UnixHTTPConnection(DOCKER_SOCK, timeout=t)
+        try:
+            conn.request('GET', path)
+            resp = conn.getresponse()
+            body = resp.read().decode('utf-8', errors='replace')
+            if resp.status != 200:
+                raise RuntimeError(f'HTTP {resp.status}: {body[:160]}')
+            return json.loads(body)
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    try:
+        data = _query('/system/df', timeout)
+        return parse_docker_df(data, volumes_skipped=False)
+    except (socket.timeout, TimeoutError):
+        try:
+            data = _query('/system/df?type=image&type=container&type=build-cache', 10.0)
+            return parse_docker_df(data, volumes_skipped=True)
+        except Exception as e2:
+            return {'ok': False, 'error': f'Docker df timeout: {e2}'}
+    except Exception as e:
+        return {'ok': False, 'error': str(e)}
+
+
 def collect_all(root_dir: Path, workers: int = 8) -> dict:
     items = discover_services(root_dir)
     containers = get_running_containers()
@@ -707,13 +1068,15 @@ def collect_all(root_dir: Path, workers: int = 8) -> dict:
             local_by_img[img] = inspect_local_image(img)
 
     upstream_cache = {}
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    with ThreadPoolExecutor(max_workers=workers + 1) as pool:
+        hygiene_fut = pool.submit(collect_docker_hygiene)
         fmap = {
             pool.submit(inspect_upstream_image, img, plat, local_by_img[img]): img
             for img in unique_imgs
         }
         for fut in as_completed(fmap):
             upstream_cache[fmap[fut]] = fut.result()
+        hygiene = hygiene_fut.result()
 
     results = [check_item(it, containers, plat, upstream_cache=upstream_cache) for it in items]
 
@@ -721,6 +1084,7 @@ def collect_all(root_dir: Path, workers: int = 8) -> dict:
         'root_dir': root_dir,
         'platform': plat,
         'services': results,
+        'hygiene': hygiene,
         'updated_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
     }
 
@@ -852,6 +1216,7 @@ def build_overview_entries(telemetry: dict, updates_only: bool, collapsed_stacks
 
     if interactive:
         entries.append(('update_all', outdated, {}))
+        entries.append(('hygiene', telemetry.get('hygiene') or {'ok': False, 'error': 'not scanned'}, {}))
     return entries
 
 
@@ -956,6 +1321,20 @@ def fmt_bytes_precise(b: int) -> str:
     if b >= 1024:
         return f'{b / 1024:.0f} KB'
     return f'{b} B'
+
+
+def fmt_elapsed(sec: float) -> str:
+    sec = max(0.0, float(sec))
+    if sec >= 3600.0:
+        h = int(sec // 3600)
+        m = int((sec % 3600) // 60)
+        s = int(sec % 60)
+        return f'{h}h {m:02d}m {s:02d}s'
+    if sec >= 60.0:
+        m = int(sec // 60)
+        s = sec % 60.0
+        return f'{m}m {s:04.1f}s'
+    return f'{sec:04.1f}s'
 
 
 def render_progress_bar(pct: float, width: int = 24) -> str:
@@ -1081,18 +1460,20 @@ def run_streaming_steps(steps: list, title: str, layout: dict):
     failures     = []
     failed_keys  = set()
     total_session_bytes = 0
+    session_t0 = time.time()
     spin_i = 0
 
     def draw(cur_idx: int, cur_elapsed: float, dl_info: dict = None):
         nonlocal spin_i
         spin = SPINNER_FRAMES[spin_i % len(SPINNER_FRAMES)]
         spin_i += 1
+        total_elapsed = max(0.0, time.time() - session_t0)
         lines = []
         sess_dl_str = f' · Total DL: {fmt_bytes_precise(total_session_bytes + (dl_info["dl_cur"] if dl_info else 0))}' if (total_session_bytes or (dl_info and dl_info['dl_cur'])) else ''
         lines.append(f'  {BOLD}{CYAN}dockver{RESET} {GRAY}v{VERSION}{RESET}  {DARK_GRAY}│{RESET}  {YELLOW}{BOLD}Executing Live Task{RESET}{GRAY}{sess_dl_str}{RESET}')
         lines.append(render_junction_line([], [inner_w - 2], '╭', '╮', '─', DARK_GRAY, indent))
         lines.append(render_full_span_row(
-            f'{BOLD}{WHITE}{title}{RESET}   {CYAN}[{spin} Step {min(cur_idx + 1, len(steps))}/{len(steps)} · {cur_elapsed:04.1f}s]{RESET}',
+            f'{BOLD}{WHITE}{title}{RESET}   {CYAN}[{spin} Step {min(cur_idx + 1, len(steps))}/{len(steps)} · {fmt_elapsed(total_elapsed)}]{RESET}',
             inner_w, DARK_GRAY, indent
         ))
         lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
@@ -1161,7 +1542,7 @@ def run_streaming_steps(steps: list, title: str, layout: dict):
         for _ in range(max(0, 10 - len(shown_logs))):
             lines.append(render_full_span_row('', inner_w, DARK_GRAY, indent))
 
-        lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent))
+        lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=True))
 
         buf = ['\033[H']
         for ln in lines:
@@ -1343,6 +1724,10 @@ def run_streaming_steps(steps: list, title: str, layout: dict):
                             step_lines.append(c)
                     break
             rc = proc.wait()
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
             elapsed = time.time() - t0
             draw(idx, elapsed, None)
             if rc == 0:
@@ -1391,11 +1776,12 @@ def run_streaming_steps(steps: list, title: str, layout: dict):
             })
         draw(idx, elapsed, None)
 
+    total_elapsed = max(0.0, time.time() - session_t0)
     time.sleep(0.5)
     dl_suffix = f' · Downloaded {fmt_bytes_precise(total_session_bytes)}' if total_session_bytes > 0 else ''
     if not failures:
-        return True, f'Completed {len(steps)} step{"s" if len(steps) != 1 else ""} successfully{dl_suffix}.', [], total_session_bytes
-    return False, f'{len(failures)} failure(s){dl_suffix} — press f to view failure report & solutions.', failures, total_session_bytes
+        return True, f'Completed {len(steps)} step{"s" if len(steps) != 1 else ""} in {fmt_elapsed(total_elapsed)}{dl_suffix}.', [], total_session_bytes
+    return False, f'{len(failures)} failure(s) in {fmt_elapsed(total_elapsed)}{dl_suffix} — press f to view failure report & solutions.', failures, total_session_bytes
 
 
 ################################################################################
@@ -1421,6 +1807,98 @@ def get_stack_actions(agg: dict) -> list:
         ('stack_recheck', f'[r] Re-check All Services in {agg["stack"]}/ Upstream'),
         ('back',          '[b] Back to Overview'),
     ]
+
+
+def get_hygiene_actions(hyg: dict) -> list:
+    dang_n = len(hyg.get('dangling_images') or [])
+    unus_n = len(hyg.get('unused_images') or [])
+    bc_sz  = hyg.get('build_cache_reclaimable', 0)
+    vol_n  = hyg.get('volumes_unused', 0)
+    dang_s = fmt_bytes_precise(hyg.get('dangling_bytes', 0)) if dang_n else '0 B'
+    im_rec = fmt_bytes_precise(hyg.get('images_reclaimable', 0))
+    bc_s   = fmt_bytes_precise(bc_sz) if bc_sz else '0 B'
+    vol_s  = fmt_bytes_precise(hyg.get('volumes_reclaimable', 0)) if vol_n else '0 B'
+    return [
+        ('prune_dangling',      f'[d] Prune Dangling Images Only ({dang_n} <none> · {dang_s})'),
+        ('prune_unused_images', f'[i] Prune All Unused Images ({dang_n} dangling + {unus_n} unused · {im_rec})'),
+        ('prune_build_cache',   f'[b] Prune Unused Build Cache ({bc_s})'),
+        ('prune_safe_all',      '[x] Safe Cleanup (Dangling Images + Build Cache)'),
+        ('prune_volumes',       f'[v] Prune Unused Local Volumes ({vol_n} unattached · {vol_s})'),
+        ('hygiene_refresh',     '[r] Refresh Storage & Stale Telemetry'),
+        ('back',                '[Esc] Back to Overview'),
+    ]
+
+
+def build_hygiene_action_meta(act_key: str, hyg: dict) -> dict:
+    """Build Level 2 Action Checkpoint metadata & streaming steps for Docker cleanup actions."""
+    dang_n = len(hyg.get('dangling_images') or [])
+    unus_n = len(hyg.get('unused_images') or [])
+    im_rec = fmt_bytes_precise(hyg.get('images_reclaimable', 0))
+    dang_s = fmt_bytes_precise(hyg.get('dangling_bytes', 0))
+    bc_s   = fmt_bytes_precise(hyg.get('build_cache_reclaimable', 0))
+    vol_n  = hyg.get('volumes_unused', 0)
+    vol_s  = fmt_bytes_precise(hyg.get('volumes_reclaimable', 0))
+
+    if act_key == 'prune_dangling':
+        return {
+            'title': f'Prune Dangling Images ({dang_n} untagged · ~{dang_s})',
+            'risk': f'{GREEN}■ SAFE — Removes untagged <none>:<none> layers only{RESET}',
+            'cmd_str': 'docker image prune -f',
+            'info': 'Deletes orphaned untagged image layers left behind by previous pulls and updates. Active and tagged images are untouched.',
+            'impact': 'Zero downtime. No containers or named images are affected.',
+            'steps': [{'kind': 'prune', 'label': 'docker image prune', 'note': 'removing dangling <none> images',
+                       'cmd': ['docker', 'image', 'prune', '-f']}],
+            'refresh_ids': [],
+        }
+    if act_key == 'prune_unused_images':
+        return {
+            'title': f'Prune All Unused Images ({dang_n + unus_n} images · ~{im_rec})',
+            'risk': f'{YELLOW}■ MODERATE — Removes dangling + unused tagged images{RESET}',
+            'cmd_str': 'docker image prune -a -f',
+            'info': 'Deletes every local image not currently referenced by a running or stopped container. If needed later, Docker simply re-pulls it.',
+            'impact': 'Zero downtime for running or stopped containers; unreferenced tags will need a re-pull if reused.',
+            'steps': [{'kind': 'prune', 'label': 'docker image prune -a', 'note': 'removing all unused images',
+                       'cmd': ['docker', 'image', 'prune', '-a', '-f']}],
+            'refresh_ids': [],
+        }
+    if act_key == 'prune_build_cache':
+        return {
+            'title': f'Prune Unused Build Cache (~{bc_s})',
+            'risk': f'{GREEN}■ SAFE — Clears unused Docker buildx/build cache{RESET}',
+            'cmd_str': 'docker builder prune -f',
+            'info': 'Removes unused local image build cache layers. Does not touch images, containers, or volumes.',
+            'impact': 'Zero downtime. Subsequent local image builds may be slightly slower once.',
+            'steps': [{'kind': 'prune', 'label': 'docker builder prune', 'note': 'clearing unused build cache',
+                       'cmd': ['docker', 'builder', 'prune', '-f']}],
+            'refresh_ids': [],
+        }
+    if act_key == 'prune_safe_all':
+        return {
+            'title': 'Safe Cleanup (Dangling Images + Build Cache)',
+            'risk': f'{GREEN}■ SAFE — Removes untagged <none> images and unused build cache{RESET}',
+            'cmd_str': 'docker image prune -f && docker builder prune -f',
+            'info': 'Runs both safe cleanup passes without touching any tagged images, stopped containers, or volumes.',
+            'impact': 'Zero downtime. Fully reversible and safe for routine maintenance.',
+            'steps': [
+                {'kind': 'prune', 'label': 'docker image prune', 'note': 'removing dangling images',
+                 'cmd': ['docker', 'image', 'prune', '-f']},
+                {'kind': 'prune', 'label': 'docker builder prune', 'note': 'clearing build cache',
+                 'cmd': ['docker', 'builder', 'prune', '-f']},
+            ],
+            'refresh_ids': [],
+        }
+    if act_key == 'prune_volumes':
+        return {
+            'title': f'Prune Unused Local Volumes ({vol_n} unattached · ~{vol_s})',
+            'risk': f'{RED}■ CAUTION — Permanently deletes unattached local volumes!{RESET}',
+            'cmd_str': 'docker volume prune -f',
+            'info': 'Deletes anonymous/unattached local volumes not referenced by ANY running or stopped container. Data inside pruned volumes cannot be recovered.',
+            'impact': f'Permanently deletes {vol_n} unattached volume(s) (~{vol_s}). Verify no needed data sits in orphaned volumes first.',
+            'steps': [{'kind': 'prune', 'label': 'docker volume prune', 'note': 'removing unattached volumes',
+                       'cmd': ['docker', 'volume', 'prune', '-f']}],
+            'refresh_ids': [],
+        }
+    return {}
 
 
 def build_action_steps_and_meta(act_key: str, target_obj) -> dict:
@@ -1694,8 +2172,10 @@ def render_overview_card(
     lines.append(render_grid_row(hdr_cells, widths, aligns, DARK_GRAY, indent))
     lines.append(render_junction_line(widths, widths, '├', '┤', '─', DARK_GRAY, indent))
 
-    grid_entries = [e for e in entries if e[0] != 'update_all']
+    grid_entries = [e for e in entries if e[0] not in ('update_all', 'hygiene')]
     update_all_entry = next((e for e in entries if e[0] == 'update_all'), None)
+    hygiene_entry = next((e for e in entries if e[0] == 'hygiene'), None)
+    hyg = telemetry.get('hygiene') or {'ok': False}
 
     if not grid_entries:
         lines.append(render_full_span_row(f'{GREEN}■ All services are up to date!{RESET}', inner_w, DARK_GRAY, indent))
@@ -1745,7 +2225,7 @@ def render_overview_card(
                 ]
                 lines.append(render_grid_row(row_cells, widths, aligns, DARK_GRAY, indent, selected=is_sel))
 
-    # Interactive: bottom "Update All" selectable action bar + 2-row Selected Preview Strip
+    # Interactive: bottom "Update All" + "Storage & Cleanup" action bars + 2-row Selected Preview Strip
     if interactive:
         lines.append(render_junction_line(widths if grid_entries else [inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
 
@@ -1770,6 +2250,31 @@ def render_overview_card(
             ua_ptr = f'{CYAN}{BOLD}❯{RESET} ' if is_ua_sel else '  '
             ua_line = f'{ua_ptr}{GREEN}[a] Update All{RESET}  {GRAY}— All containers are already up to date!{RESET}'
             lines.append(render_full_span_row(ua_line, inner_w, DARK_GRAY, indent, bg=(BG_SEL if is_ua_sel else '')))
+
+        # Second anchored action bar: Docker Storage & Stale Cleanup
+        hyg_idx = len(grid_entries) + 1
+        is_hyg_sel = (cursor_idx == hyg_idx)
+        if is_hyg_sel:
+            sel_line_idx = len(lines)
+            selected_entry = hygiene_entry
+
+        hyg_ptr = f'{CYAN}{BOLD}❯{RESET} ' if is_hyg_sel else '  '
+        if hyg.get('ok'):
+            tot_s = fmt_bytes_precise(hyg['total_disk_bytes'])
+            rec_b = hyg['total_reclaimable_bytes']
+            rec_s = fmt_bytes_precise(rec_b)
+            dang_n = len(hyg.get('dangling_images') or [])
+            unus_n = len(hyg.get('unused_images') or [])
+            warn_col = YELLOW if (rec_b >= 500_000_000 or dang_n > 0) else GREEN
+            hyg_hint = f'  {CYAN}[Enter: Inspect & Clean]{RESET}' if is_hyg_sel else ''
+            hyg_line = (
+                f'{hyg_ptr}{warn_col}{BOLD}[c] Storage & Cleanup{RESET}  '
+                f'{GRAY}{tot_s} disk · {RESET}{warn_col}{rec_s} reclaimable{RESET}'
+                f'{GRAY} ({dang_n} dangling · {unus_n} unused imgs){RESET}{hyg_hint}'
+            )
+        else:
+            hyg_line = f'{hyg_ptr}{GRAY}[c] Storage & Cleanup  — docker df unavailable{RESET}'
+        lines.append(render_full_span_row(hyg_line, inner_w, DARK_GRAY, indent, bg=(BG_SEL if is_hyg_sel else '')))
 
         # 2-row context preview strip
         lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
@@ -1821,12 +2326,42 @@ def render_overview_card(
                     f'{CYAN}[Enter: Checkpoint]{RESET}',
                     inner_w, DARK_GRAY, indent
                 ))
-        lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent))
+            elif etype == 'hygiene':
+                if hyg.get('ok'):
+                    im_s = fmt_bytes_precise(hyg['images_size'])
+                    im_r = fmt_bytes_precise(hyg['images_reclaimable'])
+                    vl_s = fmt_bytes_precise(hyg['volumes_size'])
+                    bc_s = fmt_bytes_precise(hyg['build_cache_size'])
+                    lines.append(render_full_span_row(
+                        f'{GRAY}Usage:{RESET}  {WHITE}Images {im_s}{RESET} {GRAY}({im_r} rec){RESET} · '
+                        f'{WHITE}Vols {vl_s}{RESET} {GRAY}({hyg["volumes_unused"]} unused){RESET} · '
+                        f'{WHITE}Cache {bc_s}{RESET}',
+                        inner_w, DARK_GRAY, indent
+                    ))
+                    lines.append(render_full_span_row(
+                        f'{GRAY}Stale:{RESET}  {YELLOW}{len(hyg["dangling_images"])} dangling{RESET} · '
+                        f'{WHITE}{len(hyg["unused_images"])} unused tagged{RESET} · '
+                        f'{GRAY}{hyg["containers_stopped"]} stopped ctrs{RESET}   '
+                        f'{CYAN}[Enter: Cleanup Menu]{RESET}',
+                        inner_w, DARK_GRAY, indent
+                    ))
+                else:
+                    lines.append(render_full_span_row(
+                        f'{GRAY}Status:{RESET} {RED}{hyg.get("error", "Docker socket unavailable")}{RESET}',
+                        inner_w, DARK_GRAY, indent
+                    ))
+                    lines.append(render_full_span_row(
+                        f'{GRAY}Tip:{RESET}    Ensure your user can access /var/run/docker.sock',
+                        inner_w, DARK_GRAY, indent
+                    ))
+        lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=True))
     else:
-        # Static mode: clean update summary footer
+        # Static mode: clean update summary + compact storage hygiene footer
         updates = [r for r in all_svcs if r['status_code'] in ('update', 'restart')]
-        if updates:
+        has_footer = bool(updates or hyg.get('ok'))
+        if has_footer:
             lines.append(render_junction_line(widths if grid_entries else [inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+        if updates:
             lines.append(render_full_span_row(
                 f'{BOLD}{YELLOW}Updates Available ({len(updates)}){RESET} '
                 f'{GRAY}— run interactively (without -s) for Update All & live pull progress{RESET}',
@@ -1839,9 +2374,26 @@ def render_overview_card(
                     f'  {WHITE}{service_label(u):<22}{RESET} {GRAY}{u["image"]}{RESET}  {DARK_GRAY}({ld} -> {ud}){RESET}',
                     inner_w, DARK_GRAY, indent
                 ))
-            lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent))
-        else:
-            lines.append(render_junction_line(widths if grid_entries else [inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent))
+            if hyg.get('ok'):
+                lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+        if hyg.get('ok'):
+            tot_s = fmt_bytes_precise(hyg['total_disk_bytes'])
+            rec_b = hyg['total_reclaimable_bytes']
+            rec_s = fmt_bytes_precise(rec_b)
+            im_s  = fmt_bytes_precise(hyg['images_size'])
+            vl_s  = fmt_bytes_precise(hyg['volumes_size'])
+            bc_s  = fmt_bytes_precise(hyg['build_cache_size'])
+            dang_n = len(hyg.get('dangling_images') or [])
+            unus_n = len(hyg.get('unused_images') or [])
+            rec_col = YELLOW if (rec_b >= 500_000_000 or dang_n > 0) else GREEN
+            lines.append(render_full_span_row(
+                f'{BOLD}{WHITE}Storage:{RESET} {WHITE}{tot_s}{RESET} '
+                f'{GRAY}({im_s} img · {vl_s} vol · {bc_s} cache){RESET} '
+                f'{DARK_GRAY}│{RESET} {rec_col}{BOLD}{rec_s} rec{RESET} '
+                f'{GRAY}({dang_n} dang · {unus_n} unused){RESET}',
+                inner_w, DARK_GRAY, indent
+            ))
+        lines.append(render_junction_line([inner_w - 2] if has_footer else (widths if grid_entries else [inner_w - 2]), [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=False))
 
     return lines, sel_line_idx, entries
 
@@ -1882,7 +2434,7 @@ def render_checkpoint_block(meta: dict, inner_w: int, checkpoint_btn: int, show_
             btn_parts.append(f'{DARK_GRAY}[{RESET}{GRAY}{b_lbl}{DARK_GRAY}]{RESET}')
     sel_offset = len(lines)
     lines.append(render_full_span_row('  ' + '   '.join(btn_parts), inner_w, DARK_GRAY, indent))
-    lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent))
+    lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=True))
     return lines, sel_offset
 
 
@@ -1993,7 +2545,7 @@ def render_focused_service_view(
         for k in sorted(labels.keys()):
             lines.append(render_full_span_row(f'  {GRAY}{k}:{RESET} {WHITE}{labels[k]}{RESET}', inner_w, DARK_GRAY, indent))
 
-    lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent))
+    lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=True))
     return lines, sel_line_idx
 
 
@@ -2056,7 +2608,7 @@ def render_focused_stack_view(
         else:
             lines.append(render_full_span_row(f'  {WHITE}{act_lbl}{RESET}', inner_w, DARK_GRAY, indent))
 
-    lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent))
+    lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=True))
     return lines, sel_line_idx
 
 
@@ -2165,8 +2717,166 @@ def render_failure_report_view(failures: list, layout: dict, indent: str = '  ')
         f'  {CYAN}{BOLD}[ Enter / Esc: Back to Overview ]{RESET}   {GRAY}(Press f on Overview to reopen this report anytime){RESET}',
         inner_w, DARK_GRAY, indent
     ))
-    lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent))
+    lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=True))
     return lines, 0
+
+
+def render_hygiene_view(
+    hyg: dict,
+    layout: dict,
+    sub_idx: int = 0,
+    l2_act: str = None,
+    checkpoint_btn: int = 2,
+    show_action_info: bool = True,
+    status_msg=None,
+    interactive: bool = True,
+    indent: str = '  ',
+):
+    """Render Level 1 Docker Storage & Stale Image/Volume/Cache Hygiene card."""
+    inner_w = layout['inner_w']
+    lines = []
+    sel_line_idx = 0
+
+    lines.append(render_junction_line([], [inner_w - 2], '╭', '╮', '─', DARK_GRAY, indent))
+    if not hyg or not hyg.get('ok'):
+        lines.append(render_full_span_row(
+            f'{BOLD}{CYAN}Docker Storage & Cleanup{RESET}  {DARK_GRAY}│{RESET}  {RED}■ UNAVAILABLE{RESET}',
+            inner_w, DARK_GRAY, indent
+        ))
+        lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+        lines.append(render_full_span_row(
+            f'  {RED}{hyg.get("error", "Could not query /var/run/docker.sock") if hyg else "Not scanned"}{RESET}',
+            inner_w, DARK_GRAY, indent
+        ))
+        lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=interactive))
+        return lines, 0
+
+    tot_s = fmt_bytes_precise(hyg['total_disk_bytes'])
+    rec_b = hyg['total_reclaimable_bytes']
+    rec_s = fmt_bytes_precise(rec_b)
+    rec_col = YELLOW if rec_b >= 500_000_000 else GREEN
+
+    lines.append(render_full_span_row(
+        f'{BOLD}{CYAN}Docker Storage & Cleanup{RESET}  {DARK_GRAY}│{RESET}  '
+        f'{WHITE}Total: {tot_s}{RESET}  {DARK_GRAY}│{RESET}  '
+        f'{rec_col}{BOLD}Reclaimable: {rec_s}{RESET}',
+        inner_w, DARK_GRAY, indent
+    ))
+    lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+
+    # Resource summary rows
+    im_rec_col = YELLOW if hyg['images_reclaimable'] > 0 else GREEN
+    vl_rec_col = YELLOW if hyg['volumes_reclaimable'] > 0 else GREEN
+    bc_rec_col = YELLOW if hyg['build_cache_reclaimable'] > 0 else GREEN
+    vol_note = f' {YELLOW}(timeout fallback){RESET}' if hyg.get('volumes_skipped') else ''
+
+    lines.append(render_full_span_row(
+        f'  {GRAY}Images:     {RESET}{WHITE}{hyg["images_total"]:<3}{RESET} {GRAY}({hyg["images_active"]} act){RESET}  '
+        f'{WHITE}{fmt_bytes_precise(hyg["images_size"]):<9}{RESET} '
+        f'{im_rec_col}{fmt_bytes_precise(hyg["images_reclaimable"])} rec{RESET}  '
+        f'{GRAY}({len(hyg["dangling_images"])} dang · {len(hyg["unused_images"])} unused){RESET}',
+        inner_w, DARK_GRAY, indent
+    ))
+    lines.append(render_full_span_row(
+        f'  {GRAY}Volumes:    {RESET}{WHITE}{hyg["volumes_total"]:<3}{RESET} {GRAY}({hyg["volumes_active"]} act){RESET}  '
+        f'{WHITE}{fmt_bytes_precise(hyg["volumes_size"]):<9}{RESET} '
+        f'{vl_rec_col}{fmt_bytes_precise(hyg["volumes_reclaimable"])} rec{RESET}  '
+        f'{GRAY}({hyg["volumes_unused"]} unattached){RESET}{vol_note}',
+        inner_w, DARK_GRAY, indent
+    ))
+    lines.append(render_full_span_row(
+        f'  {GRAY}BuildCache: {RESET}{WHITE}{hyg["build_cache_total"]:<3}{RESET} {GRAY}items  {RESET}  '
+        f'{WHITE}{fmt_bytes_precise(hyg["build_cache_size"]):<9}{RESET} '
+        f'{bc_rec_col}{fmt_bytes_precise(hyg["build_cache_reclaimable"])} rec{RESET}',
+        inner_w, DARK_GRAY, indent
+    ))
+    lines.append(render_full_span_row(
+        f'  {GRAY}Containers: {RESET}{WHITE}{hyg["containers_total"]:<3}{RESET} '
+        f'{GREEN}{hyg["containers_running"]} up{RESET} {GRAY}· {hyg["containers_stopped"]} stopped{RESET}  '
+        f'{WHITE}{fmt_bytes_precise(hyg["containers_rw_size"]):<10}{RESET} {GRAY}(writable layers){RESET}',
+        inner_w, DARK_GRAY, indent
+    ))
+
+    # Stale & Unused Images list
+    stale_imgs = list(hyg.get('dangling_images') or []) + list(hyg.get('unused_images') or [])
+    lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+    lines.append(render_full_span_row(
+        f'{BOLD}{WHITE}Stale & Unused Images{RESET} {GRAY}({len(stale_imgs)} total — 0 containers attached){RESET}',
+        inner_w, DARK_GRAY, indent
+    ))
+    if not stale_imgs:
+        lines.append(render_full_span_row(f'  {GREEN}■ Clean — no dangling or unused images on disk.{RESET}', inner_w, DARK_GRAY, indent))
+    else:
+        max_show = 8
+        for im in stale_imgs[:max_show]:
+            badge = f'{YELLOW}DANGLE{RESET}' if im['dangling'] else f'{CYAN}UNUSED{RESET}'
+            dt_s = im['created'][2:] if len(im['created']) == 10 else im['created']
+            tag_w = max(20, inner_w - 44)
+            tag_disp = truncate_ansi(im['tag'], tag_w)
+            lines.append(render_full_span_row(
+                f'  {badge}  {WHITE}{pad_cell(tag_disp, tag_w)}{RESET}  '
+                f'{YELLOW}{fmt_bytes_precise(im["unique_size"]):>8}{RESET} '
+                f'{GRAY}({fmt_bytes_precise(im["size"])} · {dt_s}){RESET}',
+                inner_w, DARK_GRAY, indent
+            ))
+        if len(stale_imgs) > max_show:
+            lines.append(render_full_span_row(
+                f'  {GRAY}... +{len(stale_imgs) - max_show} more stale/unused image(s){RESET}',
+                inner_w, DARK_GRAY, indent
+            ))
+
+    # Largest Local Volumes
+    top_vols = [v for v in (hyg.get('top_volumes') or []) if v['size'] > 0 or v['links'] == 0]
+    if top_vols:
+        lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+        lines.append(render_full_span_row(
+            f'{BOLD}{WHITE}Local Volumes on Docker Root{RESET} {GRAY}(largest first — check for oversized volumes on /){RESET}',
+            inner_w, DARK_GRAY, indent
+        ))
+        for v in top_vols[:5]:
+            vcol = YELLOW if (v['size'] >= 10_000_000_000 or v['links'] == 0) else WHITE
+            st_lbl = f'{YELLOW}UNUSED{RESET}' if v['links'] == 0 else f'{GRAY}{v["links"]} link{"s" if v["links"] != 1 else ""}{RESET}'
+            vname_w = max(24, inner_w - 32)
+            vname = truncate_ansi(v['name'], vname_w)
+            lines.append(render_full_span_row(
+                f'  {vcol}{pad_cell(vname, vname_w)}{RESET}  '
+                f'{vcol}{fmt_bytes_precise(v["size"]):>10}{RESET}  {st_lbl}',
+                inner_w, DARK_GRAY, indent
+            ))
+
+    if status_msg:
+        ok, msg = status_msg
+        lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+        lines.append(render_full_span_row(f'{GREEN if ok else RED}{BOLD}■ {msg}{RESET}', inner_w, DARK_GRAY, indent))
+
+    if not interactive:
+        lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=False))
+        return lines, 0
+
+    if l2_act is not None:
+        meta = build_hygiene_action_meta(l2_act, hyg)
+        c_lines, c_off = render_checkpoint_block(meta, inner_w, checkpoint_btn, show_action_info, indent)
+        sel_line_idx = len(lines) + c_off
+        lines.extend(c_lines)
+        return lines, sel_line_idx
+
+    actions = get_hygiene_actions(hyg)
+    lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+    lines.append(render_full_span_row(
+        f'{BOLD}{WHITE}Cleanup Actions{RESET} {GRAY}(↑/↓: Select · Enter: Open Checkpoint · Esc/←: Back){RESET}',
+        inner_w, DARK_GRAY, indent
+    ))
+    for idx, (act_k, act_lbl) in enumerate(actions):
+        is_sel = (idx == sub_idx)
+        if is_sel:
+            sel_line_idx = len(lines)
+            hint = f'{CYAN}[Enter: Back]{RESET}' if act_k == 'back' else f'{CYAN}[Enter: Select]{RESET}'
+            lines.append(render_full_span_row(f'{CYAN}{BOLD}❯ {act_lbl}{RESET}  {hint}', inner_w, DARK_GRAY, indent, bg=BG_SEL))
+        else:
+            lines.append(render_full_span_row(f'  {WHITE}{act_lbl}{RESET}', inner_w, DARK_GRAY, indent))
+
+    lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=True))
+    return lines, sel_line_idx
 
 
 def render_static(telemetry: dict, updates_only: bool = False):
@@ -2179,15 +2889,21 @@ def render_static(telemetry: dict, updates_only: bool = False):
     print()
 
 
+def render_hygiene_static(hyg: dict):
+    term_cols = shutil.get_terminal_size((108, 36)).columns if sys.stdout.isatty() else 108
+    layout = compute_layout(max(108, term_cols) if not sys.stdout.isatty() else term_cols)
+    lines, _ = render_hygiene_view(hyg, layout, interactive=False, indent=' ')
+    print()
+    for ln in lines:
+        print(ln)
+    print()
+
+
 ################################################################################
 # Interactive Terminal UI (Progressive Drill-Down: Level 0 -> Level 1 -> Level 2)
 ################################################################################
 
-def read_key(timeout: float = 0.5):
-    fd = sys.stdin.fileno()
-    rlist, _, _ = select.select([fd], [], [], timeout)
-    if not rlist:
-        return None
+def _parse_key_from_fd(fd: int):
     ch = os.read(fd, 1).decode('utf-8', errors='ignore')
     if ch == '\x1b':
         rlist2, _, _ = select.select([fd], [], [], 0.04)
@@ -2202,7 +2918,8 @@ def read_key(timeout: float = 0.5):
                     if ch3 == 'C': return 'RIGHT'
                     if ch3 == 'D': return 'LEFT'
                     if ch3 in ('5', '6'):
-                        os.read(fd, 1)
+                        if select.select([fd], [], [], 0.02)[0]:
+                            os.read(fd, 1)
                         return 'PGUP' if ch3 == '5' else 'PGDN'
         return 'ESC'
     if ch in ('\r', '\n'): return 'ENTER'
@@ -2210,6 +2927,33 @@ def read_key(timeout: float = 0.5):
     if ch in ('\x7f', '\x08'): return 'BACKSPACE'
     if ch == '\x03':       return 'CTRL_C'
     return ch
+
+
+def read_key(timeout: float = 0.5):
+    fd = sys.stdin.fileno()
+    rlist, _, _ = select.select([fd], [], [], timeout)
+    if not rlist:
+        return None
+    return _parse_key_from_fd(fd)
+
+
+def read_key_pulsed(timeout: float = 0.5, marker_pos=None, term_size=None):
+    fd = sys.stdin.fileno()
+    deadline = time.monotonic() + timeout
+    tick = 0.06
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return None
+        rlist, _, _ = select.select([fd], [], [], min(tick, rem))
+        if rlist:
+            return _parse_key_from_fd(fd)
+        if term_size is not None and shutil.get_terminal_size(term_size) != term_size:
+            return 'RESIZE'
+        if marker_pos is not None:
+            r, c = marker_pos
+            sys.stdout.write(f'\033[{r};{c}H{ncrush_sig(animated=True)}')
+            sys.stdout.flush()
 
 
 def build_breadcrumb(focus, l2_act):
@@ -2223,6 +2967,8 @@ def build_breadcrumb(focus, l2_act):
             lbl = 'Failure Diagnosis'
         elif ftype == 'update_all':
             lbl = 'Update All'
+        elif ftype == 'hygiene':
+            lbl = 'Storage & Cleanup'
         else:
             lbl = str(fid)
         crumbs.append(f'{CYAN if is_l1 else GRAY}{BOLD if is_l1 else ""}{lbl}{RESET}')
@@ -2280,7 +3026,7 @@ def run_interactive(telemetry: dict, updates_only: bool = False, workers: int = 
 
             crumb = build_breadcrumb(focus, l2_act)
             nav_help = (
-                '↑/↓: Select · Enter: Open · Space: Fold · a: Update All · u: Updates · r: Rescan · q: Quit'
+                '↑/↓: Select · Enter: Open · Space: Fold · a: Update All · c: Cleanup · u: Updates · r: Rescan · q: Quit'
                 if focus is None else
                 '↑/↓: Select · Enter: Open · Esc/←: Up One Level · q: Quit'
             )
@@ -2355,6 +3101,16 @@ def run_interactive(telemetry: dict, updates_only: bool = False, workers: int = 
                 selected_line_idx = len(lines) + f_sel
                 lines.extend(f_lines)
 
+            elif focus[0] == 'hygiene':
+                f_lines, f_sel = render_hygiene_view(
+                    telemetry.get('hygiene') or {}, layout,
+                    sub_idx=sub_idx, l2_act=l2_act, checkpoint_btn=checkpoint_btn,
+                    show_action_info=show_action_info, status_msg=status_msg,
+                    interactive=True, indent='  ',
+                )
+                selected_line_idx = len(lines) + f_sel
+                lines.extend(f_lines)
+
             elif focus[0] == 'failures':
                 if not last_failures:
                     focus = None
@@ -2388,8 +3144,9 @@ def run_interactive(telemetry: dict, updates_only: bool = False, workers: int = 
             sys.stdout.write(''.join(buf))
             sys.stdout.flush()
 
-            key = read_key(timeout=0.5)
-            if key is None:
+            marker_pos = find_ncrush_marker(visible)
+            key = read_key_pulsed(timeout=0.5, marker_pos=marker_pos, term_size=(term_cols, term_rows))
+            if key is None or key == 'RESIZE':
                 continue
             if key == 'CTRL_C':
                 break
@@ -2428,6 +3185,7 @@ def run_interactive(telemetry: dict, updates_only: bool = False, workers: int = 
                     ok, msg, fail_recs, _ = run_streaming_steps(meta['steps'], meta['title'], layout)
                     draw_busy(f'Refreshing status for {len(meta["refresh_ids"])} updated service(s)...')
                     refresh_services(telemetry, meta['refresh_ids'])
+                    telemetry['hygiene'] = collect_docker_hygiene()
                     status_msg = (ok, msg)
                     last_failures = fail_recs
                     focus = ('failures', None) if fail_recs else None
@@ -2439,11 +3197,13 @@ def run_interactive(telemetry: dict, updates_only: bool = False, workers: int = 
                 continue
 
             # ==================================================================
-            # LEVEL 2: Action Checkpoint (Service or Stack)
+            # LEVEL 2: Action Checkpoint (Service, Stack, or Hygiene)
             # ==================================================================
             if l2_act is not None and focus is not None:
                 if focus[0] == 'service':
                     target_obj = next((r for r in telemetry['services'] if r['id'] == focus[1]), None)
+                elif focus[0] == 'hygiene':
+                    target_obj = telemetry.get('hygiene') or {}
                 else:
                     target_obj = stack_aggregate(focus[1], [r for r in telemetry['services'] if r['stack'] == focus[1]])
                 if key in ('LEFT', 'UP', 'h', 'k'):
@@ -2455,10 +3215,18 @@ def run_interactive(telemetry: dict, updates_only: bool = False, workers: int = 
                 elif key in ('i', 'I', '?'):
                     show_action_info = not show_action_info
                 elif key in ('y', 'Y') or (key in ('ENTER', 'SPACE') and checkpoint_btn == 0):
-                    meta = build_action_steps_and_meta(l2_act, target_obj)
+                    if focus[0] == 'hygiene':
+                        meta = build_hygiene_action_meta(l2_act, target_obj)
+                    else:
+                        meta = build_action_steps_and_meta(l2_act, target_obj)
                     ok, msg, fail_recs, _ = run_streaming_steps(meta['steps'], meta['title'], layout)
-                    draw_busy('Refreshing container & upstream status...')
-                    refresh_services(telemetry, meta['refresh_ids'])
+                    if focus[0] == 'hygiene':
+                        draw_busy('Refreshing Docker storage & stale telemetry...')
+                        telemetry['hygiene'] = collect_docker_hygiene()
+                    else:
+                        draw_busy('Refreshing container & upstream status...')
+                        refresh_services(telemetry, meta['refresh_ids'])
+                        telemetry['hygiene'] = collect_docker_hygiene()
                     status_msg = (ok, msg)
                     last_failures = fail_recs
                     l2_act = None
@@ -2522,6 +3290,35 @@ def run_interactive(telemetry: dict, updates_only: bool = False, workers: int = 
                         l2_act = act_k; checkpoint_btn = 2; show_action_info = True
                 continue
 
+            if focus is not None and focus[0] == 'hygiene':
+                hyg_obj = telemetry.get('hygiene') or {}
+                actions = get_hygiene_actions(hyg_obj)
+                if key in ('ESC', 'BACKSPACE', 'LEFT', 'h', 'q'):
+                    focus = None; status_msg = None; scroll_offset = 0
+                elif key in ('UP', 'k'):
+                    sub_idx = (sub_idx - 1) % len(actions)
+                elif key in ('DOWN', 'j'):
+                    sub_idx = (sub_idx + 1) % len(actions)
+                elif key in ('d', 'i', 'b', 'x', 'v', 'r', 'ENTER', 'SPACE', 'RIGHT'):
+                    hmap = {
+                        'd': 'prune_dangling',
+                        'i': 'prune_unused_images',
+                        'b': 'prune_build_cache',
+                        'x': 'prune_safe_all',
+                        'v': 'prune_volumes',
+                        'r': 'hygiene_refresh',
+                    }
+                    act_k = hmap[key] if key in hmap else actions[sub_idx][0]
+                    if act_k == 'back':
+                        focus = None; status_msg = None; scroll_offset = 0
+                    elif act_k == 'hygiene_refresh':
+                        draw_busy('Refreshing Docker storage & stale telemetry...')
+                        telemetry['hygiene'] = collect_docker_hygiene()
+                        status_msg = (True, 'Refreshed Docker storage telemetry.')
+                    else:
+                        l2_act = act_k; checkpoint_btn = 2; show_action_info = True
+                continue
+
             # ==================================================================
             # LEVEL 0: Overview
             # ==================================================================
@@ -2550,6 +3347,9 @@ def run_interactive(telemetry: dict, updates_only: bool = False, workers: int = 
                     checkpoint_btn = 2; show_action_info = True; status_msg = None; scroll_offset = 0
                 else:
                     status_msg = (True, 'All containers are already up to date.')
+            elif key in ('c', 'C'):
+                focus = ('hygiene', None)
+                sub_idx = 0; l2_act = None; status_msg = None; scroll_offset = 0
             elif key in ('r', 'R'):
                 draw_busy(f'Rescanning {len(telemetry["services"])} services against upstream registries...')
                 telemetry = collect_all(telemetry['root_dir'], workers=workers)
@@ -2577,6 +3377,10 @@ def run_interactive(telemetry: dict, updates_only: bool = False, workers: int = 
                     elif key in ('p', 'P') and eobj:
                         focus = ('update_all', 'update_all_pull')
                         checkpoint_btn = 2; show_action_info = True; status_msg = None; scroll_offset = 0
+                elif etype == 'hygiene':
+                    if key in ('ENTER', 'SPACE', 'RIGHT', 'l'):
+                        focus = ('hygiene', None)
+                        sub_idx = 0; l2_act = None; status_msg = None; scroll_offset = 0
 
     finally:
         cleanup_term()
@@ -2591,15 +3395,27 @@ def run_interactive(telemetry: dict, updates_only: bool = False, workers: int = 
 def main():
     parser = argparse.ArgumentParser(
         prog='dockver',
-        description='Docker Compose Local vs Upstream Version Checker (mdamn duf-style TUI/CLI)',
+        description='Docker Compose Local vs Upstream Version Checker (ncrush UIUX TUI/CLI)',
     )
     parser.add_argument('path', nargs='?', default='.', help='Docker stacks root directory (default: current directory)')
     parser.add_argument('-s', '--static', action='store_true', help='Print static table and exit (auto-enabled when piped)')
     parser.add_argument('-u', '--updates-only', action='store_true', help='Only show services with updates/restarts/errors')
+    parser.add_argument('--hygiene', action='store_true', help='Inspect Docker storage, stale images, volumes, and build cache only')
     parser.add_argument('--json', action='store_true', help='Output raw JSON')
     parser.add_argument('-w', '--workers', type=int, default=8, help='Parallel registry queries (default: 8)')
     parser.add_argument('-v', '--version', action='version', version=f'dockver v{VERSION}')
     args = parser.parse_args()
+
+    if not args.json:
+        apply_ncrush_theme()
+
+    if args.hygiene:
+        hyg = collect_docker_hygiene()
+        if args.json:
+            print(json.dumps(hyg, indent=2))
+            return
+        render_hygiene_static(hyg)
+        return
 
     root_dir = Path(args.path).resolve()
     if not root_dir.is_dir():
@@ -2614,13 +3430,13 @@ def main():
 
     telemetry = collect_all(root_dir, workers=args.workers)
 
-    if not telemetry['services']:
-        print(f'{YELLOW}No compose files found in {root_dir}{RESET}', file=sys.stderr)
-        sys.exit(1)
-
     if sys.stdout.isatty() and not args.json:
         sys.stdout.write('\033[2K\r')
         sys.stdout.flush()
+
+    if not telemetry['services']:
+        print(f'{YELLOW}No compose files found in {root_dir}{RESET}', file=sys.stderr)
+        sys.exit(1)
 
     if args.json:
         clean = [
