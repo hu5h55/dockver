@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.6.1] - 2026-12-18
+
+### Fixed
+- **macOS `Terminal.app` 256-Color Pulse Fallback (`ncrush` v1.2.0)**: Added `supports_truecolor()` so non-truecolor terminals (`Apple_Terminal`, 256-color TTYs) render the breathing `⬡`/`⬢` signature using exact 256-color grayscale indices (`234..239` dark / `248..254` light) instead of 24-bit `38;2;r;g;b` SGR escapes.
+- **`tmux` / GNU `screen` Theme Detection (`ncrush` v1.2.0)**: Added instant `NCRUSH_THEME=light|dark` env override, skipped bare OSC 11 under GNU `screen` (`STY`) to eliminate 120ms stalls, and capped OSC 11 waits to 40ms under `tmux` (`TMUX`) before falling back to `COLORFGBG`.
+
+---
+
 ## [2.6.0] - 2026-12-18
 
 ### Added

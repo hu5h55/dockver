@@ -405,25 +405,46 @@ class TestBoxAlignment(unittest.TestCase):
     def test_adaptive_light_dark_theme_and_border_pulse(self):
         self.assertGreater(dockver._parse_osc11_lum("\x1b]11;rgb:ffff/ffff/ffff\x07"), 0.9)
         self.assertLess(dockver._parse_osc11_lum("\x1b]11;rgb:1010/1010/1010\x1b\\"), 0.1)
+        orig_env = {k: os.environ.get(k) for k in ("NCRUSH_THEME", "TERM_PROGRAM", "COLORTERM", "STY", "TMUX")}
 
         try:
+            os.environ["NCRUSH_THEME"] = "light"
+            self.assertEqual(dockver.detect_terminal_theme(), "light")
+            os.environ.pop("NCRUSH_THEME", None)
+            os.environ["TERM_PROGRAM"] = "Apple_Terminal"
+            os.environ["COLORTERM"] = "truecolor"
+            self.assertFalse(dockver.supports_truecolor())
+
             dockver.apply_ncrush_theme("dark")
             self.assertEqual(dockver.WHITE, "\033[39m")
             for t in (0.0, 1.57, 3.14, 4.71):
-                sig = dockver.ncrush_sig(t=t, animated=True)
+                sig = dockver.ncrush_sig(t=t, animated=True, truecolor=True)
                 v = int(re.search(r"38;2;(\d+);", sig).group(1))
                 self.assertGreaterEqual(v, dockver.THEME_DARK["SIG_LO"])
                 self.assertLessEqual(v, dockver.THEME_DARK["SIG_HI"])
+                sig256 = dockver.ncrush_sig(t=t, animated=True, truecolor=False)
+                idx = int(re.search(r"38;5;(\d+)m", sig256).group(1))
+                self.assertGreaterEqual(idx, 234)
+                self.assertLessEqual(idx, 239)
 
             dockver.apply_ncrush_theme("light")
             self.assertEqual(dockver.WHITE, "\033[39m")
             self.assertEqual(dockver.DARK_GRAY, dockver.THEME_LIGHT["DARK_GRAY"])
             for t in (0.0, 1.57, 3.14, 4.71):
-                sig = dockver.ncrush_sig(t=t, animated=True)
+                sig = dockver.ncrush_sig(t=t, animated=True, truecolor=True)
                 v = int(re.search(r"38;2;(\d+);", sig).group(1))
                 self.assertGreaterEqual(v, dockver.THEME_LIGHT["SIG_HI"])
                 self.assertLessEqual(v, dockver.THEME_LIGHT["SIG_LO"])
+                sig256 = dockver.ncrush_sig(t=t, animated=True, truecolor=False)
+                idx = int(re.search(r"38;5;(\d+)m", sig256).group(1))
+                self.assertGreaterEqual(idx, 248)
+                self.assertLessEqual(idx, 254)
         finally:
+            for k, val in orig_env.items():
+                if val is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = val
             dockver.apply_ncrush_theme("dark")
 
 

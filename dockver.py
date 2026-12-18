@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 ################################################################################
 # dockver — Docker Compose Local vs Upstream Version TUI/CLI (ncrush UIUX)
-# Version: 2.6.0
+# Version: 2.6.1
 ################################################################################
 
-VERSION = "2.6.0"
+VERSION = "2.6.1"
 
 import argparse
 import base64
@@ -80,6 +80,18 @@ DIM       = '\033[2m'
 RESET     = '\033[0m'
 
 
+def supports_truecolor() -> bool:
+    """True when terminal supports 24-bit SGR (38;2;r;g;b); False on macOS Terminal.app / 256-color TTYs."""
+    if os.environ.get('TERM_PROGRAM') == 'Apple_Terminal' or os.environ.get('TERM', '') in ('', 'dumb'):
+        return False
+    ct = os.environ.get('COLORTERM', '').lower()
+    if ct in ('truecolor', '24bit'):
+        return True
+    return os.environ.get('TERM_PROGRAM', '') in (
+        'iTerm.app', 'WezTerm', 'vscode', 'ghostty', 'Alacritty', 'kitty', 'Hyper',
+    )
+
+
 def _parse_osc11_lum(resp: str):
     m = re.search(r'rgb:([0-9a-fA-F]+)/([0-9a-fA-F]+)/([0-9a-fA-F]+)', resp)
     if not m:
@@ -89,8 +101,17 @@ def _parse_osc11_lum(resp: str):
 
 
 def detect_terminal_theme(timeout: float = 0.12) -> str:
-    """Auto-detect light vs dark terminal via live OSC 11 query with COLORFGBG fallback."""
-    if os.environ.get('TERM', '') not in ('', 'dumb'):
+    """Auto-detect light vs dark via NCRUSH_THEME, live OSC 11 (tmux/screen aware), and COLORFGBG."""
+    forced = os.environ.get('NCRUSH_THEME', '').strip().lower()
+    if forced in ('dark', 'light'):
+        return forced
+
+    term = os.environ.get('TERM', '')
+    in_screen = bool(os.environ.get('STY')) or term.startswith('screen')
+    in_tmux = bool(os.environ.get('TMUX'))
+    eff_timeout = min(timeout, 0.04) if in_tmux else timeout
+
+    if term not in ('', 'dumb') and not (in_screen and not in_tmux):
         in_fd = out_fd = None
         close_fd = False
         try:
@@ -113,7 +134,7 @@ def detect_terminal_theme(timeout: float = 0.12) -> str:
                 termios.tcsetattr(in_fd, termios.TCSANOW, new)
                 os.write(out_fd, b'\033]11;?\007')
                 buf = bytearray()
-                deadline = time.monotonic() + timeout
+                deadline = time.monotonic() + eff_timeout
                 while time.monotonic() < deadline:
                     rem = deadline - time.monotonic()
                     if not select.select([in_fd], [], [], min(0.02, max(0.001, rem)))[0]:
@@ -242,15 +263,20 @@ def pad_cell(s: str, width: int, align: str = 'left', bg: str = '') -> str:
     return f'{bg}{s}{" " * pad}{RESET if bg else ""}'
 
 
-def ncrush_sig(t: float = None, animated: bool = True) -> str:
-    """Signature ncrush bottom-right ⬡/⬢ marker (border-toned nhex.c sigmoid pulse)."""
+def ncrush_sig(t: float = None, animated: bool = True, truecolor: bool = None) -> str:
+    """Signature ncrush bottom-right ⬡/⬢ marker (border-toned nhex.c sigmoid pulse; 24-bit or 256-color)."""
     if not animated:
         return f'{DARK_GRAY}⬡{RESET}'
     if t is None:
         t = -time.monotonic() * 3.0
     s = math.sin(t)
     v = max(0, min(255, int(SIG_LO + (SIG_HI - SIG_LO) / (1.0 + math.exp(-5.0 * s)))))
-    return f'\033[38;2;{v};{v};{v}m{"⬢" if s > 0 else "⬡"}{RESET}'
+    glyph = '⬢' if s > 0 else '⬡'
+    use_tc = supports_truecolor() if truecolor is None else truecolor
+    if use_tc:
+        return f'\033[38;2;{v};{v};{v}m{glyph}{RESET}'
+    idx = 232 + max(0, min(23, int(round((v - 8) / 10.0))))
+    return f'\033[38;5;{idx}m{glyph}{RESET}'
 
 
 def render_junction_line(left_widths, right_widths, left_ch, right_ch, fill_ch='─', col=None, indent='  ', sig: bool = False, sig_animated: bool = False):
