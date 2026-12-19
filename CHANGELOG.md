@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.7.0] - 2026-12-19
+
+### Changed
+- **Audit-Grade Code Clarity & Documentation (`nclear` VISIBILITY Standard)**:
+  - Added `# SPDX-License-Identifier: MIT` and a comprehensive plain-text module header contract in `dockver.py` documenting runtime scope, security & trust boundaries (privileges, `shell=False` subprocess safety, read-only filesystem scope vs. Level 2 confirmed mutations, HTTPS/Unix-socket egress, and in-memory secret handling), and exit codes.
+  - Upgraded all 78 top-level functions in `dockver.py` with strict zero-markup 7-tag `Input:` (`Parameters:` + `External Sources:`), `Objective:`, `Output:` (`Return:` + `Side Effects:`), and realistic literal `Example Output:` contracts, plus full docstrings on all classes, methods, and inner helpers (`97/97` definitions documented).
+  - Added numbered `# Step N:` phase walkthrough headers across all long functions and explicit inline fail-open/fail-closed justification comments inside all 19 broad exception handlers.
+  - Upgraded `tests/test_dockver.py` with `# SPDX-License-Identifier: MIT`, expanded module docstring, and 100% class/method/helper docstrings (`33/33` definitions) passing `nclear-check --test-mode` with zero behavioral changes.
+
+---
+
 ## [2.6.1] - 2026-12-18
 
 ### Fixed

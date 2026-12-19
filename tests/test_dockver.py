@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Unit tests for dockver.py."""
+# SPDX-License-Identifier: MIT
+"""Unit test suite for dockver.py.
+
+Verifies Compose discovery, .env expansion, host-wide discovery, Docker Hub and
+OCI registry ref parsing, error diagnosis, batch update planning, Docker
+storage hygiene parsing, pixel-exact box alignment across widths, adaptive
+light/dark theming, Braille spinner execution, and CLI behavior.
+"""
 
 import io
 import os
@@ -29,6 +36,7 @@ def make_mock_service(
     upstream_short="35.0.3",
     compressed_size=492_600_000,
 ):
+    """Build a realistic checked service telemetry dictionary for unit tests."""
     state_map = {"up": "UP", "exited": "EXITED", "none": "NONE"}
     return {
         "id": f"{stack}/{service}",
@@ -67,7 +75,10 @@ def make_mock_service(
 
 
 class TestComposeDiscovery(unittest.TestCase):
+    """Verify Compose variable interpolation, file precedence, parse errors, and host-wide discovery."""
+
     def test_expand_vars_and_defaults(self):
+        """Verify ${VAR}, ${VAR:-default}, empty-string fallback, and unset variable preservation."""
         env = {"TAG": "v2.1.0", "EMPTY": ""}
         self.assertEqual(dockver.expand_vars("ghcr.io/app:${TAG}", env), "ghcr.io/app:v2.1.0")
         self.assertEqual(dockver.expand_vars("ghcr.io/app:${MISSING:-latest}", env), "ghcr.io/app:latest")
@@ -75,6 +86,7 @@ class TestComposeDiscovery(unittest.TestCase):
         self.assertEqual(dockver.expand_vars("ghcr.io/app:${UNSET}", env), "ghcr.io/app:${UNSET}")
 
     def test_discover_services_precedence_and_dotenv(self):
+        """Verify compose.yaml takes precedence over docker-compose.yml and expands .env values."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             stack = root / "myapp"
@@ -97,6 +109,7 @@ class TestComposeDiscovery(unittest.TestCase):
             self.assertTrue(items[0]["compose_file"].endswith("compose.yaml"))
 
     def test_discover_services_parse_error_captured(self):
+        """Verify malformed YAML is captured as an explicit parse_error item rather than crashing discovery."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             bad = root / "broken"
@@ -107,6 +120,7 @@ class TestComposeDiscovery(unittest.TestCase):
             self.assertIsNotNone(items[0]["parse_error"])
 
     def test_discover_host_services_compose_siblings_and_standalone(self):
+        """Verify host-wide discovery finds labeled Compose stacks, sibling down stacks, and standalone containers."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "docker"
             active = root / "jellyfin"
@@ -174,7 +188,10 @@ class TestComposeDiscovery(unittest.TestCase):
 
 
 class TestRegistryParsing(unittest.TestCase):
+    """Verify Docker Hub reference classification and image:tag splitting across registry host formats."""
+
     def test_parse_dockerhub_ref(self):
+        """Verify official, user, and docker.io refs resolve to (ns, repo, tag) while third-party registries return None."""
         self.assertEqual(dockver.parse_dockerhub_ref("nginx"), ("library", "nginx", "latest"))
         self.assertEqual(dockver.parse_dockerhub_ref("nginx:1.27-alpine"), ("library", "nginx", "1.27-alpine"))
         self.assertEqual(dockver.parse_dockerhub_ref("docker.io/caddy:2"), ("library", "caddy", "2"))
@@ -188,6 +205,7 @@ class TestRegistryParsing(unittest.TestCase):
         self.assertIsNone(dockver.parse_dockerhub_ref("localhost:5000/custom:1"))
 
     def test_split_image_tag(self):
+        """Verify split_image_tag preserves registry host port numbers while extracting explicit or default 'latest' tags."""
         self.assertEqual(dockver.split_image_tag("nginx"), ("nginx", "latest"))
         self.assertEqual(dockver.split_image_tag("nginx:1.27"), ("nginx", "1.27"))
         self.assertEqual(dockver.split_image_tag("localhost:5000/app"), ("localhost:5000/app", "latest"))
@@ -195,25 +213,33 @@ class TestRegistryParsing(unittest.TestCase):
 
 
 class TestFailureDiagnosis(unittest.TestCase):
+    """Verify automatic failure classification into SOLVABLE, COMPOSE MISTAKE, and TRANSIENT categories."""
+
     def test_429_rate_limit_diagnosis(self):
+        """Verify Docker Hub 429 rate-limit errors classify as SOLVABLE and not a Compose bug."""
         diag = dockver.diagnose_error("toomanyrequests: You have reached your pull rate limit", "caddy:latest")
         self.assertEqual(diag["category"], "SOLVABLE")
         self.assertFalse(diag["is_compose_bug"])
         self.assertIn("429", diag["title"])
 
     def test_404_manifest_unknown_is_compose_mistake(self):
+        """Verify 404 / manifest unknown errors classify as COMPOSE MISTAKE with is_compose_bug=True."""
         diag = dockver.diagnose_error("manifest unknown: not found", "nginx:bad-tag", "/docker/app/compose.yaml")
         self.assertEqual(diag["category"], "COMPOSE MISTAKE")
         self.assertTrue(diag["is_compose_bug"])
 
     def test_transient_timeout(self):
+        """Verify TLS handshake timeouts classify as TRANSIENT and not a Compose bug."""
         diag = dockver.diagnose_error("TLS handshake timeout")
         self.assertEqual(diag["category"], "TRANSIENT")
         self.assertFalse(diag["is_compose_bug"])
 
 
 class TestBatchPlanning(unittest.TestCase):
+    """Verify Update All step generation deduplicates shared pulls and honors container state."""
+
     def test_deduplicates_shared_image_and_respects_stopped_state(self):
+        """Verify shared images are pulled once and only running containers schedule a dependent compose up -d step."""
         s_running = make_mock_service(stack="nextcloud", service="nextcloud", image="nextcloud:35", state_code="up")
         s_stopped = make_mock_service(stack="nextcloud", service="cron", image="nextcloud:35", state_code="exited")
         meta = dockver.build_action_steps_and_meta("update_all_smart", [s_running, s_stopped])
@@ -227,7 +253,10 @@ class TestBatchPlanning(unittest.TestCase):
 
 
 class TestDockerHygiene(unittest.TestCase):
+    """Verify Docker Engine /system/df parsing (modern and legacy) and cleanup checkpoint metadata."""
+
     def _sample_df(self):
+        """Return a modern Docker Engine /system/df JSON fixture with images, containers, volumes, and build cache."""
         return {
             "LayersSize": 10_000_000_000,
             "ImageUsage": {
@@ -272,6 +301,7 @@ class TestDockerHygiene(unittest.TestCase):
         }
 
     def test_parse_docker_df_modern_payload(self):
+        """Verify modern ImageUsage/ContainerUsage/VolumeUsage/BuildCacheUsage fields parse into exact hygiene totals."""
         hyg = dockver.parse_docker_df(self._sample_df())
         self.assertTrue(hyg["ok"])
         self.assertEqual(hyg["images_total"], 3)
@@ -287,6 +317,7 @@ class TestDockerHygiene(unittest.TestCase):
         self.assertEqual(hyg["containers_stopped"], 1)
 
     def test_parse_docker_df_legacy_fallback(self):
+        """Verify legacy top-level Images/Containers/Volumes/BuildCache payloads parse with accurate dangling image totals."""
         legacy = {
             "LayersSize": 500_000_000,
             "Images": [
@@ -302,6 +333,7 @@ class TestDockerHygiene(unittest.TestCase):
         self.assertEqual(hyg["images_reclaimable"], 200_000_000)
 
     def test_hygiene_action_metas(self):
+        """Verify every hygiene cleanup action produces non-empty execution steps and a command preview string."""
         hyg = dockver.parse_docker_df(self._sample_df())
         for act in ("prune_dangling", "prune_unused_images", "prune_build_cache", "prune_safe_all", "prune_volumes"):
             meta = dockver.build_hygiene_action_meta(act, hyg)
@@ -310,12 +342,16 @@ class TestDockerHygiene(unittest.TestCase):
 
 
 class TestBoxAlignment(unittest.TestCase):
+    """Verify pixel-exact box alignment, ncrush marker positioning, and adaptive light/dark palettes."""
+
     def _assert_aligned(self, lines, expected_outer):
+        """Assert every rendered line has visible cell width equal to expected_outer."""
         for line in lines:
             w = dockver.vis_len(line)
             self.assertEqual(w, expected_outer, f"Misaligned line (width {w} != {expected_outer}): {line!r}")
 
     def test_views_have_zero_misalignment_across_widths(self):
+        """Verify all 10 interactive and static views align cleanly with a bottom-right ncrush marker across 84, 108, and 140 cols."""
         svcs = [
             make_mock_service(stack="caddy", service="caddy", image="caddy:2-alpine", state_code="up", status_code="current", local_short="2.11.7", upstream_short="2.11.7"),
             make_mock_service(stack="nextcloud", service="nextcloud", image="nextcloud:35", state_code="up", status_code="update"),
@@ -403,6 +439,7 @@ class TestBoxAlignment(unittest.TestCase):
                 self.assertEqual(pos[1], expected_outer - 2)
 
     def test_adaptive_light_dark_theme_and_border_pulse(self):
+        """Verify OSC 11 luminance parsing, NCRUSH_THEME override, Apple_Terminal 256-color fallback, and pulse bounds."""
         self.assertGreater(dockver._parse_osc11_lum("\x1b]11;rgb:ffff/ffff/ffff\x07"), 0.9)
         self.assertLess(dockver._parse_osc11_lum("\x1b]11;rgb:1010/1010/1010\x1b\\"), 0.1)
         orig_env = {k: os.environ.get(k) for k in ("NCRUSH_THEME", "TERM_PROGRAM", "COLORTERM", "STY", "TMUX")}
@@ -449,7 +486,10 @@ class TestBoxAlignment(unittest.TestCase):
 
 
 class TestCLI(unittest.TestCase):
+    """Verify CLI flags, duration formatting, cumulative streaming timers, Braille spinner, and PTY cleanup."""
+
     def test_version_flag(self):
+        """Verify --version prints 'dockver v<VERSION>' and exits 0."""
         res = subprocess.run(
             [sys.executable, str(REPO_ROOT / "dockver.py"), "--version"],
             capture_output=True,
@@ -459,12 +499,14 @@ class TestCLI(unittest.TestCase):
         self.assertEqual(res.stdout.strip(), f"dockver v{dockver.VERSION}")
 
     def test_fmt_elapsed_formatting(self):
+        """Verify fmt_elapsed formats sub-minute, multi-minute, and multi-hour durations consistently."""
         self.assertEqual(dockver.fmt_elapsed(0.0), "00.0s")
         self.assertEqual(dockver.fmt_elapsed(10.4), "10.4s")
         self.assertEqual(dockver.fmt_elapsed(74.2), "1m 14.2s")
         self.assertEqual(dockver.fmt_elapsed(3665.0), "1h 01m 05s")
 
     def test_execute_live_steps_header_timer_is_cumulative(self):
+        """Verify run_streaming_steps emits Braille spinner frames and keeps header elapsed time monotonic across steps."""
         layout = dockver.compute_layout(108)
         steps = [
             {"kind": "compose", "label": "step-one", "note": "first", "cmd": [sys.executable, "-c", "import time; time.sleep(0.35)"]},
@@ -487,6 +529,7 @@ class TestCLI(unittest.TestCase):
         self.assertGreaterEqual(step2_times[-1], 0.5)
 
     def test_braille_spinner_frames_and_runner(self):
+        """Verify SPINNER_FRAMES are 1-cell Braille glyphs and run_with_spinner renders percentage/detail and restores cursor."""
         self.assertEqual(dockver.SPINNER_FRAMES, ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"))
         for ch in dockver.SPINNER_FRAMES:
             self.assertEqual(dockver.char_width(ch), 1)
@@ -495,10 +538,14 @@ class TestCLI(unittest.TestCase):
             dockver.run_with_spinner("Fail...", lambda: (_ for _ in ()).throw(RuntimeError("err")), enabled=False)
 
         class _FakeTTY(io.StringIO):
+            """In-memory StringIO stream that reports isatty() == True for spinner animation tests."""
+
             def isatty(self):
+                """Return True to simulate an interactive TTY stdout."""
                 return True
 
         def _work(on_progress=None):
+            """Simulated worker reporting 40% progress and returning 'done' after a short delay."""
             if on_progress:
                 on_progress(pct=40, detail='jellyfin (4/10)')
             time.sleep(0.18)
@@ -521,6 +568,7 @@ class TestCLI(unittest.TestCase):
         self.assertIn("\033[2K\r\033[?25h", out)
 
     def test_empty_dir_pty_clears_scanning_banner(self):
+        """Verify running dockver on an empty directory inside a PTY wipes the spinner line before printing the warning."""
         with tempfile.TemporaryDirectory() as tmp:
             master_fd, slave_fd = pty.openpty()
             try:

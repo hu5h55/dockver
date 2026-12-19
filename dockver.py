@@ -1,10 +1,47 @@
 #!/usr/bin/env python3
-################################################################################
-# dockver — Docker Compose Local vs Upstream Version TUI/CLI (ncrush UIUX)
-# Version: 2.6.1
-################################################################################
+# SPDX-License-Identifier: MIT
+"""dockver — Docker Compose local vs. upstream image version TUI/CLI (ncrush UIUX).
 
-VERSION = "2.6.1"
+Single-file Docker Compose and standalone container version auditor with an
+interactive progressive drill-down terminal UI (Level 0 Overview -> Level 1
+Deep-Dive -> Level 2 Action Checkpoints) plus static and JSON CLI modes.
+Requires Python 3.8+ and PyYAML; all HTTP, Unix-socket, terminal, and
+concurrency primitives use only the Python standard library.
+
+Security & Trust Boundaries:
+  - Privileges: Runs strictly unprivileged as the invoking user (typically a
+    member of the docker group with read/write access to /var/run/docker.sock);
+    never invokes sudo or attempts privilege escalation.
+  - Subprocess safety: All subprocess calls use shell=False with explicit argv
+    lists (docker, docker compose, docker buildx). Read-only inspection probes
+    enforce hard timeouts (10s-25s), and streaming commands disable Compose
+    ANSI cursor rewrites via COMPOSE_ANSI=never.
+  - File system writes: Strictly read-only on the local filesystem (reads
+    Compose YAML files, .env files, and optional ~/.docker/config.json). Never
+    modifies Compose files or writes temporary files. Docker daemon mutations
+    (image pulls, container recreates/restarts, and image/cache/volume prunes)
+    execute only after explicit interactive Level 2 user confirmation.
+  - Network egress & privacy: Queries Docker Hub public tag metadata over
+    HTTPS (https://hub.docker.com/v2/repositories/{ns}/{repo}/tags/{tag}) with
+    default TLS verification and User-Agent 'dockver/<VERSION>', queries
+    non-Hub registries via 'docker buildx imagetools inspect', and talks to the
+    local Docker Engine over /var/run/docker.sock (GET /system/df and
+    POST /images/create). No host telemetry leaves the machine beyond the
+    requested image repository and tag identifiers.
+  - Secret handling: Optional basic-auth entries from ~/.docker/config.json
+    are decoded and re-encoded solely in memory into the X-Registry-Auth HTTP
+    header sent to local /var/run/docker.sock; credentials are never logged,
+    printed, or exported.
+
+Exit Codes:
+  - 0: Normal completion (interactive exit, static render, JSON output,
+    --hygiene, --version, or --help).
+  - 1: Fatal runtime error (PyYAML missing, target directory does not exist,
+    or zero Compose stacks and Docker containers discovered).
+  - 2: Invalid CLI arguments (from argparse).
+"""
+
+VERSION = "2.7.0"
 
 import argparse
 import base64
@@ -81,7 +118,31 @@ RESET     = '\033[0m'
 
 
 def supports_truecolor() -> bool:
-    """True when terminal supports 24-bit SGR (38;2;r;g;b); False on macOS Terminal.app / 256-color TTYs."""
+    """
+    Input:
+      - Parameters: None.
+      - External Sources:
+          * Environment variables: TERM_PROGRAM, TERM, COLORTERM.
+
+    Objective:
+      Determine whether the active terminal emulator supports 24-bit truecolor
+      ANSI SGR sequences (ESC[38;2;r;g;bm) for smooth border-pulse rendering.
+      Processing rules:
+        1. Immediately return False for macOS Terminal.app (Apple_Terminal) and
+           empty or dumb TERM values, which garble 24-bit escapes.
+        2. Return True if COLORTERM is 'truecolor' or '24bit'.
+        3. Otherwise return True only for known truecolor TERM_PROGRAM values
+           (iTerm.app, WezTerm, vscode, ghostty, Alacritty, kitty, Hyper).
+
+    Output:
+      - Return (bool): True if 24-bit RGB SGR escapes are safe; False to fall
+        back to 256-color grayscale indices.
+      - Side Effects: None (pure environment read).
+
+    Example Output:
+      True   # COLORTERM='truecolor' on Alacritty
+      False  # TERM_PROGRAM='Apple_Terminal'
+    """
     if os.environ.get('TERM_PROGRAM') == 'Apple_Terminal' or os.environ.get('TERM', '') in ('', 'dumb'):
         return False
     ct = os.environ.get('COLORTERM', '').lower()
@@ -93,6 +154,34 @@ def supports_truecolor() -> bool:
 
 
 def _parse_osc11_lum(resp: str):
+    """
+    Input:
+      - Parameters:
+          * resp (str): Raw ASCII reply string captured after sending an
+            OSC 11 background-color query (e.g. '\\x1b]11;rgb:1010/1010/1010\\x07').
+      - External Sources: None.
+
+    Objective:
+      Extract normalized RGB channel values from an XTerm OSC 11 color report
+      and compute ITU-R BT.709 relative luminance so callers can classify a
+      terminal background as light (>= 0.5) or dark (< 0.5).
+      Processing rules:
+        1. Match 'rgb:<hex>/<hex>/<hex>' (supporting 1-, 2-, 3-, or 4-digit hex
+           channel depths).
+        2. Normalize each channel against (16 ** len(ch)) - 1 into [0.0, 1.0].
+        3. Compute luminance = 0.2126*r + 0.7152*g + 0.0722*b; return None if
+           the pattern is absent.
+
+    Output:
+      - Return (float | None): Relative luminance in [0.0, 1.0], or None when
+        resp contains no valid OSC 11 rgb: payload.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      1.0    # '\\x1b]11;rgb:ffff/ffff/ffff\\x07'
+      0.063  # '\\x1b]11;rgb:1010/1010/1010\\x1b\\\\'
+      None   # ''
+    """
     m = re.search(r'rgb:([0-9a-fA-F]+)/([0-9a-fA-F]+)/([0-9a-fA-F]+)', resp)
     if not m:
         return None
@@ -101,7 +190,43 @@ def _parse_osc11_lum(resp: str):
 
 
 def detect_terminal_theme(timeout: float = 0.12) -> str:
-    """Auto-detect light vs dark via NCRUSH_THEME, live OSC 11 (tmux/screen aware), and COLORFGBG."""
+    """
+    Input:
+      - Parameters:
+          * timeout (float): Maximum seconds to wait for a live OSC 11
+            terminal reply (default 0.12; capped at 0.04 inside tmux).
+      - External Sources:
+          * Environment variables: NCRUSH_THEME, TERM, STY, TMUX, COLORFGBG.
+          * Terminal streams / device: sys.stdin, sys.stderr, or /dev/tty
+            (raw non-canonical OSC 11 probe when attached to a real TTY).
+
+    Objective:
+      Auto-detect whether the user's terminal uses a light or dark background
+      without requiring a manual theme flag.
+      Processing rules:
+        1. Honor explicit NCRUSH_THEME='dark'|'light' override immediately.
+        2. Skip live OSC 11 probing when TERM is empty/'dumb' or under bare GNU
+           screen (STY without TMUX) to prevent 120ms stalls; cap wait at 40ms
+           under tmux.
+        3. Query OSC 11 (ESC]11;?BEL) on stdin/stderr or /dev/tty in non-echo,
+           non-canonical termios mode, parse luminance via _parse_osc11_lum(),
+           and always restore termios settings and close any opened /dev/tty.
+        4. On timeout or non-TTY fallback, inspect COLORFGBG background index
+           (7, 15, or 244..255 -> 'light'); default safely to 'dark'.
+
+    Output:
+      - Return (str): Either 'light' or 'dark'.
+      - Side Effects: Temporarily toggles termios flags on stdin or /dev/tty
+        and writes the 7-byte OSC 11 query sequence when probing a live TTY;
+        restores original termios state in finally.
+
+    Example Output:
+      'dark'
+      'light'
+    """
+    # ------------------------------------------------------------------
+    # Step 1: Check explicit NCRUSH_THEME override and multiplexer flags
+    # ------------------------------------------------------------------
     forced = os.environ.get('NCRUSH_THEME', '').strip().lower()
     if forced in ('dark', 'light'):
         return forced
@@ -111,6 +236,9 @@ def detect_terminal_theme(timeout: float = 0.12) -> str:
     in_tmux = bool(os.environ.get('TMUX'))
     eff_timeout = min(timeout, 0.04) if in_tmux else timeout
 
+    # ------------------------------------------------------------------
+    # Step 2: Probe live terminal background via OSC 11 when safe
+    # ------------------------------------------------------------------
     if term not in ('', 'dumb') and not (in_screen and not in_tmux):
         in_fd = out_fd = None
         close_fd = False
@@ -151,12 +279,16 @@ def detect_terminal_theme(timeout: float = 0.12) -> str:
                 if lum is not None:
                     return 'light' if lum >= 0.5 else 'dark'
             except Exception:
+                # Fail-open: OSC 11 probing is best-effort; if termios, select,
+                # or TTY I/O fails on an exotic terminal, fall back to COLORFGBG.
                 pass
             finally:
                 if old is not None:
                     try:
                         termios.tcsetattr(in_fd, termios.TCSANOW, old)
                     except Exception:
+                        # Fail-open: TTY may have closed mid-probe; ignore
+                        # restore errors so process teardown is not aborted.
                         pass
                 if close_fd:
                     try:
@@ -164,6 +296,9 @@ def detect_terminal_theme(timeout: float = 0.12) -> str:
                     except OSError:
                         pass
 
+    # ------------------------------------------------------------------
+    # Step 3: Fall back to COLORFGBG environment heuristic or 'dark'
+    # ------------------------------------------------------------------
     fgbg = os.environ.get('COLORFGBG', '')
     if ';' in fgbg:
         try:
@@ -176,6 +311,30 @@ def detect_terminal_theme(timeout: float = 0.12) -> str:
 
 
 def apply_ncrush_theme(mode: str = None) -> str:
+    """
+    Input:
+      - Parameters:
+          * mode (str | None): Explicit 'dark' or 'light' palette name, or None
+            to auto-detect via detect_terminal_theme().
+      - External Sources:
+          * Module palette dicts: THEME_DARK, THEME_LIGHT.
+          * Terminal/environment (indirectly via detect_terminal_theme() when
+            mode is None or invalid).
+
+    Objective:
+      Bind the module-level ANSI color globals (RED, GREEN, YELLOW, BLUE, CYAN,
+      MAGENTA, GRAY, DARK_GRAY, WHITE, BG_SEL) and breathing-signature pulse
+      bounds (SIG_LO, SIG_HI) to the selected ncrush adaptive palette.
+
+    Output:
+      - Return (str): Active theme mode ('dark' or 'light').
+      - Side Effects: Mutates module-level ANSI color constants and SIG_LO /
+        SIG_HI globals in place.
+
+    Example Output:
+      'dark'
+      'light'
+    """
     global RED, GREEN, YELLOW, BLUE, CYAN, MAGENTA, GRAY, DARK_GRAY, WHITE, BG_SEL, SIG_LO, SIG_HI
     chosen = mode if mode in ('dark', 'light') else detect_terminal_theme()
     pal = THEME_LIGHT if chosen == 'light' else THEME_DARK
@@ -199,6 +358,29 @@ SPINNER_FRAMES = ('⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇',
 ################################################################################
 
 def char_width(ch: str) -> int:
+    """
+    Input:
+      - Parameters:
+          * ch (str): Single Unicode code point (length-1 string).
+      - External Sources:
+          * Python stdlib Unicode database: unicodedata.combining(),
+            unicodedata.east_asian_width().
+
+    Objective:
+      Compute the exact terminal cell width (0, 1, or 2) of a single character
+      so rounded box borders and table columns never drift on combining marks
+      or East Asian wide/fullwidth glyphs.
+
+    Output:
+      - Return (int): 0 for combining marks, 2 for East Asian 'W'/'F' wide
+        characters, and 1 for all standard single-cell characters.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      1  # char_width('⠋') or char_width('A')
+      2  # char_width('日')
+      0  # char_width('\\u0301')
+    """
     if unicodedata.combining(ch):
         return 0
     ea = unicodedata.east_asian_width(ch)
@@ -208,12 +390,59 @@ def char_width(ch: str) -> int:
 
 
 def vis_len(s: str) -> int:
+    """
+    Input:
+      - Parameters:
+          * s (str): Arbitrary string that may contain ANSI SGR escape codes.
+      - External Sources:
+          * Module regex constant ANSI_RE.
+
+    Objective:
+      Calculate the visible terminal column width of an ANSI-styled string by
+      stripping CSI escape sequences and summing char_width() across all
+      remaining code points.
+
+    Output:
+      - Return (int): Non-negative count of terminal cells occupied by s.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      7   # vis_len('\\033[38;5;150m■ UP\\033[0m') -> 4; vis_len('CURRENT') -> 7
+      0   # vis_len('')
+    """
     plain = ANSI_RE.sub('', s)
     return sum(char_width(c) for c in plain)
 
 
 def truncate_ansi(text: str, max_w: int) -> str:
-    """Safely truncate an ANSI-styled string to at most max_w terminal cells."""
+    """
+    Input:
+      - Parameters:
+          * text (str): Plain or ANSI-styled text string.
+          * max_w (int): Maximum allowed visible terminal cell width.
+      - External Sources:
+          * Module constants ANSI_RE, GRAY, RESET.
+
+    Objective:
+      Truncate an ANSI-styled string to fit strictly within max_w terminal
+      cells without splitting multi-byte escape sequences or leaking open SGR
+      colors.
+      Processing rules:
+        1. Return '' if max_w <= 0, or text unchanged if vis_len(text) <= max_w.
+        2. Reserve 2 cells for a gray '..' ellipsis when max_w >= 4.
+        3. Stream characters between ANSI_RE matches, preserving escape codes
+           while counting visible cell widths via char_width().
+        4. Append '{GRAY}..{RESET}' (or RESET when max_w < 4) so styling is
+           always cleanly terminated.
+
+    Output:
+      - Return (str): Truncated ANSI string whose vis_len() is <= max_w.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      'ghcr.io/immich-app/i\\033[38;5;245m..\\033[0m'
+      ''  # when max_w <= 0
+    """
     if max_w <= 0:
         return ''
     if vis_len(text) <= max_w:
@@ -248,6 +477,32 @@ def truncate_ansi(text: str, max_w: int) -> str:
 
 
 def pad_cell(s: str, width: int, align: str = 'left', bg: str = '') -> str:
+    """
+    Input:
+      - Parameters:
+          * s (str): Cell content (plain or ANSI-styled).
+          * width (int): Exact target terminal cell width.
+          * align (str): Alignment mode ('left', 'right', or 'center'; default 'left').
+          * bg (str): Optional ANSI background SGR code applied across the
+            entire cell width (default '').
+      - External Sources:
+          * Module constant RESET.
+
+    Objective:
+      Format a single table cell to occupy exactly width visible columns,
+      truncating overflow with truncate_ansi(), re-injecting background color
+      after any internal RESET sequences when bg is active, and padding with
+      spaces according to align.
+
+    Output:
+      - Return (str): ANSI string whose vis_len() equals width (for width >= 0).
+      - Side Effects: None (pure function).
+
+    Example Output:
+      'nginx     '                         # pad_cell('nginx', 10, 'left')
+      '     nginx'                         # pad_cell('nginx', 10, 'right')
+      '\\033[48;5;236mnginx     \\033[0m'  # with bg=BG_SEL
+    """
     if vis_len(s) > width:
         s = truncate_ansi(s, width)
     vlen = vis_len(s)
@@ -264,7 +519,36 @@ def pad_cell(s: str, width: int, align: str = 'left', bg: str = '') -> str:
 
 
 def ncrush_sig(t: float = None, animated: bool = True, truecolor: bool = None) -> str:
-    """Signature ncrush bottom-right ⬡/⬢ marker (border-toned nhex.c sigmoid pulse; 24-bit or 256-color)."""
+    """
+    Input:
+      - Parameters:
+          * t (float | None): Optional phase angle in radians; when None,
+            derived from -time.monotonic() * 3.0.
+          * animated (bool): If True, compute breathing sigmoid brightness and
+            alternate '⬡'/'⬢'; if False, return static dim '⬡' (default True).
+          * truecolor (bool | None): Explicit 24-bit override; when None,
+            delegates to supports_truecolor().
+      - External Sources:
+          * Monotonic clock: time.monotonic() (when animated is True and t is None).
+          * Module theme globals: DARK_GRAY, RESET, SIG_LO, SIG_HI.
+          * Environment variables (indirectly via supports_truecolor() when
+            truecolor is None).
+
+    Objective:
+      Render the 1-cell ncrush bottom-right border marker ('⬡' / '⬢') whose
+      luminance breathes subtly around the box border tone using an nhex.c
+      sigmoid curve, automatically falling back to 256-color grayscale indices
+      (232..255) on non-truecolor terminals.
+
+    Output:
+      - Return (str): ANSI-styled single-cell marker string ('⬡' or '⬢').
+      - Side Effects: None (pure function aside from reading monotonic clock).
+
+    Example Output:
+      '\\033[38;5;238m⬡\\033[0m'      # animated=False (static mode)
+      '\\033[38;2;77;77;77m⬢\\033[0m'  # animated=True, truecolor=True
+      '\\033[38;5;239m⬢\\033[0m'       # animated=True, truecolor=False
+    """
     if not animated:
         return f'{DARK_GRAY}⬡{RESET}'
     if t is None:
@@ -280,6 +564,44 @@ def ncrush_sig(t: float = None, animated: bool = True, truecolor: bool = None) -
 
 
 def render_junction_line(left_widths, right_widths, left_ch, right_ch, fill_ch='─', col=None, indent='  ', sig: bool = False, sig_animated: bool = False):
+    """
+    Input:
+      - Parameters:
+          * left_widths (list[int]): Column widths of the row above this border
+            (empty list for a top outer border).
+          * right_widths (list[int]): Column widths of the row below this border
+            (empty list for a bottom outer border).
+          * left_ch (str): Left corner/junction character (e.g. '╭', '├', '╰').
+          * right_ch (str): Right corner/junction character (e.g. '╮', '┤', '╯').
+          * fill_ch (str): Horizontal rule glyph (default '─').
+          * col (str | None): Border ANSI color escape (defaults to DARK_GRAY).
+          * indent (str): Leading indentation spaces (default '  ').
+          * sig (bool): If True, embed the ncrush ⬡/⬢ marker at chars[-2]
+            (default False).
+          * sig_animated (bool): Passed to ncrush_sig() when sig is True
+            (default False).
+      - External Sources:
+          * Module theme globals: DARK_GRAY, RESET (and ncrush_sig() globals
+            when sig is True).
+
+    Objective:
+      Draw a pixel-aligned horizontal box-drawing divider that places exact
+      T-junctions ('┬', '┴') and cross-junctions ('┼') wherever column dividers
+      from the upper and lower rows meet, optionally embedding the signature
+      ncrush bottom-right marker.
+
+    Output:
+      - Return (str): Complete ANSI-styled border line matching the exact outer
+        cell width of the card.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      '  \\033[38;5;238m╭────────────────────────────────────────────────╮\\033[0m'
+      '  \\033[38;5;238m╰──────────────────────────────────────────────\\033[0m\\033[38;5;238m⬡\\033[0m\\033[38;5;238m─╯\\033[0m'
+    """
+    # ------------------------------------------------------------------
+    # Step 1: Compute column divider cut offsets above and below the rule
+    # ------------------------------------------------------------------
     if col is None:
         col = DARK_GRAY
     top_cuts = set()
@@ -296,6 +618,9 @@ def render_junction_line(left_widths, right_widths, left_ch, right_ch, fill_ch='
         bot_cuts.add(pos)
         pos += 1
 
+    # ------------------------------------------------------------------
+    # Step 2: Assemble horizontal rule glyphs and optional ncrush marker
+    # ------------------------------------------------------------------
     total_inner = (
         sum(left_widths) + 2 * len(left_widths) + max(0, len(left_widths) - 1)
         if left_widths
@@ -322,7 +647,28 @@ def render_junction_line(left_widths, right_widths, left_ch, right_ch, fill_ch='
 
 
 def find_ncrush_marker(visible_lines: list):
-    """Return 1-based (row, col) of the last visible ⬡/⬢ border marker, or None."""
+    """
+    Input:
+      - Parameters:
+          * visible_lines (list[str]): Currently rendered terminal lines (in
+            top-to-bottom order, possibly containing ANSI SGR escapes).
+      - External Sources:
+          * Module regex constant ANSI_RE.
+
+    Objective:
+      Locate the 1-based terminal (row, col) coordinates of the bottom-most
+      visible ncrush marker ('⬡' or '⬢') so read_key_pulsed() can animate that
+      single cell in place via CSI CUP without redrawing the full frame.
+
+    Output:
+      - Return (tuple[int, int] | None): 1-based (row, col) coordinate pair, or
+        None if no marker is visible in the current viewport.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      (24, 106)
+      None
+    """
     for r_idx in range(len(visible_lines) - 1, -1, -1):
         plain = ANSI_RE.sub('', visible_lines[r_idx])
         for ch in ('⬡', '⬢'):
@@ -342,19 +688,69 @@ def run_with_spinner(
     progress: bool = False,
     **kwargs,
 ):
-    """Run blocking `fn(*args, **kwargs)` with a live Braille spinner, percentage bar & active phase."""
+    """
+    Input:
+      - Parameters:
+          * label (str): Primary status message displayed beside the spinner.
+          * fn (callable): Blocking callable to execute in a worker thread.
+          * *args: Positional arguments forwarded to fn.
+          * color (str | None): ANSI accent escape for spinner and progress bar
+            (defaults to CYAN).
+          * clear_screen (bool): If True, clears the active screen and renders
+            on row 2 (used inside the interactive alternate buffer); if False,
+            renders inline on the current line and wipes it on exit.
+          * enabled (bool): Master switch; False bypasses animation (e.g. --json).
+          * progress (bool): If True, injects an on_progress(pct, detail, done,
+            total) callback kwarg into fn.
+          * **kwargs: Keyword arguments forwarded to fn.
+      - External Sources:
+          * Terminal stream & dimensions: sys.stdout (isatty, write, flush),
+            shutil.get_terminal_size((80, 24)).
+          * Module constants: SPINNER_FRAMES, CYAN, DARK_GRAY, WHITE, GRAY,
+            BOLD, RESET.
+
+    Objective:
+      Execute a blocking operation concurrently on a daemon worker thread while
+      rendering a smooth 10-frame Braille spinner (~12.5 fps), optional 10-cell
+      percentage progress bar, and active phase detail on TTY stdout.
+      Processing rules:
+        1. If enabled is False or stdout is not a TTY, invoke fn(*args, **kwargs)
+           synchronously with zero terminal escape output.
+        2. Spawn a daemon thread that captures either the return value or any
+           BaseException (fail-closed re-raise on the main thread after cleanup).
+        3. Loop at 80ms cadence refreshing the single line, adapting the bar to
+           narrow terminals (< 72 cols omits the 10-cell bar and keeps pct%).
+        4. Always restore the cursor and clear the inline status line in
+           finally when clear_screen is False.
+
+    Output:
+      - Return (Any): Exact return value produced by fn(*args, **kwargs).
+      - Side Effects: Spawns a daemon thread and writes ANSI spinner/progress
+        updates plus cursor hide/show escapes to sys.stdout when attached to a
+        TTY. Re-raises any exception raised by fn.
+
+    Example Output:
+      {'root_dir': None, 'services': [...], 'hygiene': {...}}
+    """
+    # ------------------------------------------------------------------
+    # Step 1: Bypass animation cleanly in non-TTY or disabled modes
+    # ------------------------------------------------------------------
     if not enabled or not sys.stdout.isatty():
         return fn(*args, **kwargs)
 
     if color is None:
         color = CYAN
 
+    # ------------------------------------------------------------------
+    # Step 2: Set up thread-safe progress state and launch worker thread
+    # ------------------------------------------------------------------
     state = {'pct': None, 'detail': ''}
     state_lock = threading.Lock()
     result, err = [None], [None]
     finished = threading.Event()
 
     def _report(pct=None, detail=None, done=None, total=None):
+        """Input: pct/detail/done/total -> Objective: Update shared spinner progress state safely under state_lock -> Output: None."""
         with state_lock:
             if done is not None and total:
                 pct = int(round((done / total) * 100))
@@ -368,9 +764,13 @@ def run_with_spinner(
         call_kwargs['on_progress'] = _report
 
     def _worker():
+        """Input: closure over fn, args, call_kwargs -> Objective: Run fn and capture return value or BaseException before signaling finished -> Output: None."""
         try:
             result[0] = fn(*args, **call_kwargs)
         except BaseException as exc:
+            # Fail-closed: capture every exception (including KeyboardInterrupt
+            # or SystemExit) so the main thread restores cursor state before
+            # re-raising the exact error.
             err[0] = exc
         finally:
             finished.set()
@@ -378,6 +778,9 @@ def run_with_spinner(
     t = threading.Thread(target=_worker, daemon=True)
     t.start()
 
+    # ------------------------------------------------------------------
+    # Step 3: Animate Braille spinner and progress bar until worker finishes
+    # ------------------------------------------------------------------
     if clear_screen:
         sys.stdout.write('\033[H\033[J')
     else:
@@ -414,12 +817,40 @@ def run_with_spinner(
             sys.stdout.write('\033[2K\r\033[?25h')
             sys.stdout.flush()
 
+    # ------------------------------------------------------------------
+    # Step 4: Re-raise worker exception if any, else return worker result
+    # ------------------------------------------------------------------
     if err[0] is not None:
         raise err[0]
     return result[0]
 
 
 def render_full_span_row(text: str, total_inner_w: int, col=None, indent='  ', bg: str = '') -> str:
+    """
+    Input:
+      - Parameters:
+          * text (str): Row content (plain or ANSI-styled).
+          * total_inner_w (int): Exact inner cell width between the left and
+            right box borders.
+          * col (str | None): Border ANSI color (defaults to DARK_GRAY).
+          * indent (str): Leading indentation spaces (default '  ').
+          * bg (str): Optional row selection background SGR code (default '').
+      - External Sources:
+          * Module theme globals: DARK_GRAY, RESET.
+
+    Objective:
+      Render a full-width boxed row enclosed by vertical border glyphs ('│')
+      with 1 space of inner padding on each side, truncating or right-padding
+      text to keep total outer box alignment exact.
+
+    Output:
+      - Return (str): ANSI-styled boxed row string of width
+        len(indent) + total_inner_w + 2.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      '  \\033[38;5;238m│\\033[0m DOCKER — 4 services                         \\033[38;5;238m│\\033[0m'
+    """
     if col is None:
         col = DARK_GRAY
     content_w = max(0, total_inner_w - 2)
@@ -428,6 +859,32 @@ def render_full_span_row(text: str, total_inner_w: int, col=None, indent='  ', b
 
 
 def render_grid_row(cells, widths, aligns=None, col=None, indent='  ', selected: bool = False) -> str:
+    """
+    Input:
+      - Parameters:
+          * cells (list[str]): Ordered cell text values for one table row.
+          * widths (list[int]): Target visible cell width for each column.
+          * aligns (list[str] | None): Per-column alignment ('left'/'right'/
+            'center'); defaults to 'left' for every column.
+          * col (str | None): Border/separator ANSI color (defaults to DARK_GRAY).
+          * indent (str): Leading indentation spaces (default '  ').
+          * selected (bool): If True, applies BG_SEL highlight across all cells
+            and internal column separators (default False).
+      - External Sources:
+          * Module theme globals: DARK_GRAY, BG_SEL, RESET.
+
+    Objective:
+      Render a multi-column boxed table row with 1-space cell padding and
+      vertical '│' column dividers, guaranteeing exact column alignment and
+      continuous selection highlight background when selected is True.
+
+    Output:
+      - Return (str): Complete ANSI-styled table row string.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      '  \\033[38;5;238m│\\033[0m caddy    \\033[38;5;238m│\\033[0m ● UP   \\033[38;5;238m│\\033[0m 2.11.7 \\033[38;5;238m│\\033[0m 2.11.7 \\033[38;5;238m│\\033[0m ■ CURRENT \\033[38;5;238m│\\033[0m'
+    """
     if col is None:
         col = DARK_GRAY
     if aligns is None:
@@ -447,6 +904,29 @@ def render_grid_row(cells, widths, aligns=None, col=None, indent='  ', selected:
 ################################################################################
 
 def load_dotenv(stack_dir: Path) -> dict:
+    """
+    Input:
+      - Parameters:
+          * stack_dir (Path): Directory of a Docker Compose stack that may
+            contain an optional .env file.
+      - External Sources:
+          * Process environment: os.environ.
+          * File (optional, read-only): <stack_dir>/.env (UTF-8 KEY=VALUE lines).
+
+    Objective:
+      Build the effective environment dictionary for variable substitution in a
+      Compose file by seeding from os.environ and overlaying KEY=VALUE entries
+      from stack_dir/.env (ignoring blank lines and '#' comments, stripping
+      surrounding single or double quotes). Fails open on OSError so unreadable
+      .env files do not abort stack discovery.
+
+    Output:
+      - Return (dict[str, str]): Merged environment mapping.
+      - Side Effects: Read-only open/read of <stack_dir>/.env when present.
+
+    Example Output:
+      {'PATH': '/usr/bin:/bin', 'APP_VER': '1.2.3'}
+    """
     env = dict(os.environ)
     env_file = stack_dir / '.env'
     if not env_file.is_file():
@@ -464,7 +944,31 @@ def load_dotenv(stack_dir: Path) -> dict:
 
 
 def expand_vars(val: str, env: dict) -> str:
+    """
+    Input:
+      - Parameters:
+          * val (str): Raw string value from a Compose file (e.g. image or
+            container_name) potentially containing ${VAR}, ${VAR:-default}, or
+            ${VAR-default} expressions.
+          * env (dict[str, str]): Effective environment map from load_dotenv().
+      - External Sources:
+          * Module regex constant ENV_VAR_RE.
+
+    Objective:
+      Interpolate Docker Compose shell-style variable references in val so
+      version checks inspect the exact image tag and container name Docker
+      Compose will deploy. Unset variables without a default remain literal.
+
+    Output:
+      - Return (str): Interpolated string.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      'ghcr.io/app:v2.1.0'  # expand_vars('ghcr.io/app:${TAG}', {'TAG': 'v2.1.0'})
+      'ghcr.io/app:latest'  # expand_vars('ghcr.io/app:${MISSING:-latest}', {})
+    """
     def repl(m):
+        """Input: regex match -> Objective: Resolve ${VAR} or ${VAR:-default} against env -> Output: substituted string."""
         var, default = m.group(1), m.group(2)
         if var in env and env[var] != '':
             return env[var]
@@ -473,16 +977,72 @@ def expand_vars(val: str, env: dict) -> str:
 
 
 def _parse_compose_dir(sdir: Path, compose_file: Path = None, stack_name: str = None) -> list:
-    """Parse a single Compose directory into normalized service item dicts."""
+    """
+    Input:
+      - Parameters:
+          * sdir (Path): Directory housing a Docker Compose stack.
+          * compose_file (Path | None): Explicit Compose file path, or None to
+            resolve by COMPOSE_CANDIDATES precedence (compose.yaml >
+            compose.yml > docker-compose.yml > docker-compose.yaml).
+          * stack_name (str | None): Display stack name override (defaults to
+            sdir.name).
+      - External Sources:
+          * Filesystem (read-only): Compose YAML file and optional <sdir>/.env.
+          * Module constant COMPOSE_CANDIDATES and yaml.safe_load().
+
+    Objective:
+      Parse a single Compose stack directory into normalized service descriptor
+      dictionaries ready for local/upstream inspection.
+      Processing rules:
+        1. Locate the highest-precedence Compose file and load stack .env.
+        2. Parse YAML via yaml.safe_load(); on any parse/IO exception, fail
+           open with a single synthetic '(parse error)' service item so the
+           broken file is surfaced visibly in the UI rather than silently
+           dropped.
+        3. Emit one normalized dict per service declaring an 'image:' key,
+           expanding ${VAR} references in image and container_name.
+
+    Output:
+      - Return (list[dict]): List of normalized service descriptors (empty list
+        if no Compose file exists in sdir). Keys: id, stack, service,
+        container_name, image, compose_file, stack_dir, compose_project,
+        standalone, parse_error.
+      - Side Effects: Read-only filesystem checks and file reads.
+
+    Example Output:
+      [
+          {
+              'id': 'myapp/web',
+              'stack': 'myapp',
+              'service': 'web',
+              'container_name': 'web_prod',
+              'image': 'nginx:1.2.3',
+              'compose_file': '/srv/docker/myapp/compose.yaml',
+              'stack_dir': '/srv/docker/myapp',
+              'compose_project': 'myapp',
+              'standalone': False,
+              'parse_error': None,
+          }
+      ]
+    """
+    # ------------------------------------------------------------------
+    # Step 1: Resolve Compose file path and load stack .env variables
+    # ------------------------------------------------------------------
     if compose_file is None:
         compose_file = next((sdir / c for c in COMPOSE_CANDIDATES if (sdir / c).is_file()), None)
     if compose_file is None or not compose_file.is_file():
         return []
     sname = stack_name or sdir.name
     env = load_dotenv(sdir)
+
+    # ------------------------------------------------------------------
+    # Step 2: Parse YAML safely, surfacing broken files as explicit items
+    # ------------------------------------------------------------------
     try:
         data = yaml.safe_load(compose_file.read_text(encoding='utf-8', errors='ignore')) or {}
     except Exception as e:
+        # Fail-open: capture YAML syntax, encoding, or filesystem read errors
+        # as a visible '(parse error)' row instead of aborting the entire scan.
         return [{
             'id': f'{sname}/(error)',
             'stack': sname,
@@ -496,6 +1056,9 @@ def _parse_compose_dir(sdir: Path, compose_file: Path = None, stack_name: str = 
             'parse_error': str(e),
         }]
 
+    # ------------------------------------------------------------------
+    # Step 3: Normalize every image-backed service entry
+    # ------------------------------------------------------------------
     proj_name = str(data.get('name') or '').strip()
     services = data.get('services') or {}
     items = []
@@ -523,7 +1086,29 @@ def _parse_compose_dir(sdir: Path, compose_file: Path = None, stack_name: str = 
 
 
 def has_local_compose(root_dir: Path) -> bool:
-    """Fast check whether root_dir (or any direct non-hidden child) contains a Compose file."""
+    """
+    Input:
+      - Parameters:
+          * root_dir (Path): Directory to inspect (typically current working dir).
+      - External Sources:
+          * Filesystem (read-only): Directory entries under root_dir and its
+            direct non-hidden subdirectories.
+          * Module constant COMPOSE_CANDIDATES.
+
+    Objective:
+      Quickly decide whether bare 'dockver' should scope locally to root_dir or
+      automatically switch into host-wide Docker Engine auto-discovery.
+      Returns True as soon as any Compose file is found in root_dir or a direct
+      non-hidden child folder; fails open to False on OSError.
+
+    Output:
+      - Return (bool): True if a local Compose file exists; False otherwise.
+      - Side Effects: Read-only directory listing and stat calls.
+
+    Example Output:
+      True   # root_dir contains compose.yaml or <child>/docker-compose.yml
+      False  # empty or non-Docker directory like /tmp
+    """
     try:
         for cand in COMPOSE_CANDIDATES:
             if (root_dir / cand).is_file():
@@ -539,6 +1124,32 @@ def has_local_compose(root_dir: Path) -> bool:
 
 
 def discover_services(root_dir: Path) -> list:
+    """
+    Input:
+      - Parameters:
+          * root_dir (Path): Explicit single-stack directory or parent folder
+            containing one or more stack subdirectories.
+      - External Sources:
+          * Filesystem (read-only): Compose files and .env files under root_dir
+            or its immediate non-hidden subdirectories.
+          * Module constant COMPOSE_CANDIDATES.
+
+    Objective:
+      Discover and parse all Docker Compose services scoped to root_dir.
+      Processing rules:
+        1. If root_dir itself contains a Compose file, scope solely to root_dir.
+        2. Otherwise sort immediate non-hidden child directories case-insensitively
+           and collect every directory containing a Compose file.
+        3. Parse each discovered stack directory via _parse_compose_dir().
+
+    Output:
+      - Return (list[dict]): Ordered list of normalized service item dicts
+        (empty list if no Compose files are found or root_dir is unreadable).
+      - Side Effects: Read-only filesystem traversal and YAML/.env reads.
+
+    Example Output:
+      [{'id': 'caddy/caddy', 'stack': 'caddy', 'service': 'caddy', 'image': 'caddy:2-alpine', ...}]
+    """
     stack_dirs = []
     for cand in COMPOSE_CANDIDATES:
         if (root_dir / cand).is_file():
@@ -565,9 +1176,50 @@ def discover_services(root_dir: Path) -> list:
 
 def discover_host_services(containers: dict, include_siblings: bool = True):
     """
-    Host-wide Docker discovery (Option 1: Docker Engine labels + sibling Compose folders + standalone containers).
-    Returns: (items: list[dict], discovered_roots: list[Path])
+    Input:
+      - Parameters:
+          * containers (dict): Container index returned by
+            get_running_containers() containing keys 'by_name', 'by_compose',
+            and 'all'.
+          * include_siblings (bool): If True, scan sibling subdirectories of
+            each discovered stack parent root to also pick up 'docker compose
+            down' stacks whose containers no longer exist (default True).
+      - External Sources:
+          * Filesystem (read-only): Compose files and sibling directories
+            referenced by com.docker.compose.project.config_files and
+            com.docker.compose.project.working_dir labels.
+          * Module constant COMPOSE_CANDIDATES.
+
+    Objective:
+      Perform zero-config host-wide discovery of every Compose stack and
+      standalone 'docker run' container on the machine.
+      Processing rules:
+        1. Extract existing Compose file paths and working directories from
+           Docker Engine container labels and record their parent stack roots.
+        2. Optionally walk sibling directories under each discovered parent
+           root to catch stopped/removed stacks that still live on disk.
+        3. Disambiguate colliding folder names ('<parent>/<name>') and parse
+           every discovered stack via _parse_compose_dir().
+        4. Match live/stopped containers to parsed Compose services and append
+           every unmatched container under the '(standalone)' virtual stack
+           with standalone=True.
+
+    Output:
+      - Return (tuple[list[dict], list[Path]]):
+          * items: Ordered list of Compose and '(standalone)' service dicts.
+          * discovered_roots: Deduplicated list of resolved parent directories
+            hosting discovered Compose stacks.
+      - Side Effects: Read-only filesystem stat, iterdir, and YAML/.env reads.
+
+    Example Output:
+      (
+          [{'id': 'jellyfin/jellyfin', ...}, {'id': '(standalone)/ad-hoc-redis', 'standalone': True, ...}],
+          [Path('/home/hu5h/docker')],
+      )
     """
+    # ------------------------------------------------------------------
+    # Step 1: Collect Compose stack paths from Docker container labels
+    # ------------------------------------------------------------------
     stack_map = OrderedDict()  # resolved stack_dir -> compose_file Path (or None to auto-pick)
     parent_roots = OrderedDict()  # resolved parent_dir -> True
 
@@ -601,7 +1253,9 @@ def discover_host_services(containers: dict, include_siblings: bool = True):
                 if parent != sdir and parent != parent.parent:
                     parent_roots[parent] = True
 
-    # Option 1: scan sibling directories of discovered compose stack parents (catches `down` stacks too!)
+    # ------------------------------------------------------------------
+    # Step 2: Scan sibling directories of stack roots to catch down stacks
+    # ------------------------------------------------------------------
     if include_siblings:
         for parent in list(parent_roots.keys()):
             try:
@@ -618,7 +1272,9 @@ def discover_host_services(containers: dict, include_siblings: bool = True):
                 if cf is not None:
                     stack_map[rdir] = cf
 
-    # Disambiguate if two stacks under different roots share the exact same folder name
+    # ------------------------------------------------------------------
+    # Step 3: Disambiguate stack names and parse every discovered Compose dir
+    # ------------------------------------------------------------------
     name_counts = {}
     for sdir in stack_map:
         name_counts[sdir.name] = name_counts.get(sdir.name, 0) + 1
@@ -628,7 +1284,9 @@ def discover_host_services(containers: dict, include_siblings: bool = True):
         sname = f'{sdir.parent.name}/{sdir.name}' if name_counts.get(sdir.name, 0) > 1 else sdir.name
         items.extend(_parse_compose_dir(sdir, compose_file=stack_map[sdir], stack_name=sname))
 
-    # Track which Docker Engine containers are already represented by a Compose service
+    # ------------------------------------------------------------------
+    # Step 4: Match containers to Compose services and append standalones
+    # ------------------------------------------------------------------
     matched_cids = set()
     by_name = containers.get('by_name', {})
     by_compose = containers.get('by_compose', {})
@@ -652,7 +1310,6 @@ def discover_host_services(containers: dict, include_siblings: bool = True):
         if c and c.get('id'):
             matched_cids.add(c['id'])
 
-    # Append standalone `docker run` containers (or compose containers whose file no longer exists on disk)
     for cinfo in sorted(containers.get('all', []), key=lambda c: c.get('name', '').lower()):
         if cinfo.get('id') in matched_cids:
             continue
@@ -681,6 +1338,26 @@ def discover_host_services(containers: dict, include_siblings: bool = True):
 ################################################################################
 
 def host_platform_key() -> str:
+    """
+    Input:
+      - Parameters: None.
+      - External Sources:
+          * Python stdlib OS architecture probe: platform.machine().
+
+    Objective:
+      Translate the host CPU architecture reported by platform.machine() into
+      the OCI platform string ('linux/<arch>') used to pick matching manifest
+      entries in Docker Hub and OCI image indexes.
+
+    Output:
+      - Return (str): OCI platform key (e.g. 'linux/amd64', 'linux/arm64',
+        'linux/arm/v7', or 'linux/<raw_machine>' fallback).
+      - Side Effects: None (pure syscall read).
+
+    Example Output:
+      'linux/amd64'
+      'linux/arm64'
+    """
     m = platform.machine().lower()
     arch_map = {
         'x86_64': 'amd64',
@@ -693,6 +1370,29 @@ def host_platform_key() -> str:
 
 
 def extract_version_label(labels: dict) -> str:
+    """
+    Input:
+      - Parameters:
+          * labels (dict): Image OCI/legacy label map (non-dict values return '').
+      - External Sources: None.
+
+    Objective:
+      Extract a human-readable application version string from standard image
+      metadata labels in priority order: org.opencontainers.image.version,
+      io.hass.version, org.label-schema.version, build_version, version.
+      Strips LinuxServer.io 'Linuxserver.io version:- <ver> Build-date:- ...'
+      wrappers when present.
+
+    Output:
+      - Return (str): Extracted version token, or '' when no version label is
+        present.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      '2.11.7'
+      '10.10.3-ls42'
+      ''
+    """
     if not isinstance(labels, dict):
         return ''
     for key in (
@@ -713,6 +1413,25 @@ def extract_version_label(labels: dict) -> str:
 
 
 def fmt_iso_date(iso_str: str) -> str:
+    """
+    Input:
+      - Parameters:
+          * iso_str (str): ISO-8601 timestamp string (e.g. from Docker or
+            Docker Hub metadata) or empty string.
+      - External Sources: None.
+
+    Objective:
+      Normalize an ISO-8601 timestamp into a compact 'YYYY-MM-DD' date token
+      for overview and detail cards; return '' on empty or malformed input.
+
+    Output:
+      - Return (str): 'YYYY-MM-DD' string or '' if no leading date matches.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      '2026-11-30'
+      ''
+    """
     if not iso_str:
         return ''
     m = re.match(r'^(\d{4})-(\d{2})-(\d{2})', str(iso_str))
@@ -722,6 +1441,26 @@ def fmt_iso_date(iso_str: str) -> str:
 
 
 def fmt_size(num_bytes: int) -> str:
+    """
+    Input:
+      - Parameters:
+          * num_bytes (int): Non-negative byte count (0 or None yields '-').
+      - External Sources: None.
+
+    Objective:
+      Format a byte size into a compact human-readable binary unit string
+      (B, KB, MB rounded to whole numbers; GB, TB, PB formatted to 1 decimal
+      place) for image size badges.
+
+    Output:
+      - Return (str): Formatted size string, or '-' when num_bytes <= 0.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      '1.9 GB'
+      '470 MB'
+      '-'
+    """
     if not num_bytes or num_bytes <= 0:
         return '-'
     for unit in ('B', 'KB', 'MB', 'GB', 'TB'):
@@ -732,6 +1471,26 @@ def fmt_size(num_bytes: int) -> str:
 
 
 def short_sha(digest: str, length: int = 10) -> str:
+    """
+    Input:
+      - Parameters:
+          * digest (str): Full image ref with '@sha256:...', 'sha256:...' hash,
+            raw hex digest, or empty string.
+          * length (int): Number of leading hex characters to return (default 10).
+      - External Sources: None.
+
+    Objective:
+      Strip any repository '@' prefix and 'sha256:' algorithm prefix from a
+      content digest and truncate to length hex characters for compact display.
+
+    Output:
+      - Return (str): Truncated hex digest prefix, or '' if digest is empty.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      'deadbeef12'  # short_sha('repo@sha256:deadbeef123456', 10)
+      ''            # short_sha('')
+    """
     if not digest:
         return ''
     if '@' in digest:
@@ -742,6 +1501,44 @@ def short_sha(digest: str, length: int = 10) -> str:
 
 
 def get_running_containers() -> dict:
+    """
+    Input:
+      - Parameters: None.
+      - External Sources:
+          * Subprocess: ['docker', 'ps', '-a', '--format', '{{.ID}}'] (15s timeout).
+          * Subprocess: ['docker', 'inspect', <id>, ...] (20s timeout).
+
+    Objective:
+      Snapshot every Docker container on the host (running and stopped) and
+      index them by container name and Compose (project, service) pair so
+      service checks and host-wide discovery can correlate Compose declarations
+      with live container state.
+      Processing rules:
+        1. List all container IDs via 'docker ps -a'; return empty indexes when
+           none exist.
+        2. Inspect all containers in a single batched 'docker inspect' call;
+           return empty indexes on non-zero returncode.
+        3. Normalize each container record including running state, health,
+           image ID, config image, and Docker Compose labels.
+
+    Output:
+      - Return (dict): Container index with keys:
+          * by_name (dict[str, dict]): Container name -> normalized info dict.
+          * by_compose (dict[tuple[str, str], dict]): (project, service) -> info.
+          * all (list[dict]): All normalized container info dicts.
+      - Side Effects: Spawns read-only 'docker ps' and 'docker inspect'
+        subprocesses (shell=False).
+
+    Example Output:
+      {
+          'by_name': {'caddy': {'id': 'a1b2c3d4e5f6', 'name': 'caddy', 'running': True, ...}},
+          'by_compose': {('caddy', 'caddy'): {'id': 'a1b2c3d4e5f6', ...}},
+          'all': [{'id': 'a1b2c3d4e5f6', 'name': 'caddy', 'running': True, 'status': 'running', ...}],
+      }
+    """
+    # ------------------------------------------------------------------
+    # Step 1: Enumerate all container IDs and batch-inspect metadata
+    # ------------------------------------------------------------------
     r = subprocess.run(['docker', 'ps', '-a', '--format', '{{.ID}}'], capture_output=True, text=True, timeout=15)
     ids = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
     if not ids:
@@ -751,6 +1548,9 @@ def get_running_containers() -> dict:
     if r2.returncode != 0:
         return {'by_name': {}, 'by_compose': {}, 'all': []}
 
+    # ------------------------------------------------------------------
+    # Step 2: Normalize container records and build lookup indexes
+    # ------------------------------------------------------------------
     by_name = {}
     by_compose = {}
     all_ctrs = []
@@ -784,6 +1584,38 @@ def get_running_containers() -> dict:
 
 
 def inspect_local_image(image_ref: str) -> dict:
+    """
+    Input:
+      - Parameters:
+          * image_ref (str): Docker image reference (e.g. 'caddy:2-alpine' or
+            'ghcr.io/org/app:latest').
+      - External Sources:
+          * Subprocess: ['docker', 'image', 'inspect', image_ref] (10s timeout).
+
+    Objective:
+      Inspect whether image_ref exists in the local Docker image store and
+      extract its image ID, repo digests, creation date, uncompressed size,
+      OCI version label, and full label dictionary. Returns a present=False
+      skeleton when the image has not been pulled locally.
+
+    Output:
+      - Return (dict): Always contains keys:
+          * present (bool), id (str), digests (list[str]), created (str),
+            size (int), version (str), labels (dict[str, str]).
+      - Side Effects: Spawns read-only 'docker image inspect' subprocess
+        (shell=False).
+
+    Example Output:
+      {
+          'present': True,
+          'id': 'sha256:aaaa...',
+          'digests': ['sha256:bbbb...'],
+          'created': '2026-11-20',
+          'size': 48234496,
+          'version': '2.11.7',
+          'labels': {'org.opencontainers.image.version': '2.11.7'},
+      }
+    """
     r = subprocess.run(['docker', 'image', 'inspect', image_ref], capture_output=True, text=True, timeout=10)
     if r.returncode != 0:
         return {'present': False, 'digests': [], 'labels': {}, 'size': 0, 'created': '', 'version': '', 'id': ''}
@@ -808,6 +1640,31 @@ def inspect_local_image(image_ref: str) -> dict:
 
 
 def parse_dockerhub_ref(image_ref: str):
+    """
+    Input:
+      - Parameters:
+          * image_ref (str): Docker image reference with optional registry
+            host, namespace, tag, or '@sha256:...' digest suffix.
+      - External Sources: None.
+
+    Objective:
+      Determine whether image_ref targets Docker Hub (implicit official
+      library, implicit <user>/<repo>, or explicit docker.io / index.docker.io
+      / registry-1.docker.io host) and split it into (namespace, repo, tag) for
+      zero-pull-quota Hub web API queries. Returns None for third-party
+      registries (ghcr.io, lscr.io, quay.io, localhost:5000, etc.).
+
+    Output:
+      - Return (tuple[str, str, str] | None): (namespace, repository, tag)
+        tuple for Docker Hub refs (defaulting namespace to 'library' and tag to
+        'latest'), or None for non-Docker-Hub refs.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      ('library', 'nginx', '1.27-alpine')
+      ('louislam', 'uptime-kuma', '1')
+      None  # for 'ghcr.io/immich-app/immich-server:release'
+    """
     ref = image_ref.split('@', 1)[0]
     parts = ref.split('/')
     if len(parts) == 1:
@@ -838,7 +1695,53 @@ def parse_dockerhub_ref(image_ref: str):
 
 
 def inspect_dockerhub_web_api(ns: str, repo: str, tag: str, plat: str) -> dict:
-    """Query Docker Hub public web metadata API (zero pull quota, immune to 429)."""
+    """
+    Input:
+      - Parameters:
+          * ns (str): Docker Hub namespace (e.g. 'library' or 'louislam').
+          * repo (str): Repository name (e.g. 'nginx').
+          * tag (str): Tag name (e.g. 'latest' or '1.27-alpine').
+          * plat (str): Target OCI platform string (e.g. 'linux/amd64').
+      - External Sources:
+          * HTTPS endpoint: https://hub.docker.com/v2/repositories/{ns}/{repo}/tags/{tag}
+            (GET, 15s timeout, User-Agent 'dockver/<VERSION>').
+          * Module constant VERSION.
+
+    Objective:
+      Fetch upstream tag digests, push date, and compressed platform image size
+      from the public Docker Hub web metadata API without touching
+      registry-1.docker.io, consuming 0 Docker Hub pull-rate-limit quota.
+      Processing rules:
+        1. Issue HTTPS GET with 15s timeout; on HTTP or network/JSON error,
+           return a structured ok=False error dict (fail-open so callers can
+           fall back to registry v2 manifest inspection).
+        2. Collect both the top-level manifest-list digest and the platform-
+           specific image digest, push timestamp, and compressed byte size.
+
+    Output:
+      - Return (dict): Structured upstream metadata dict:
+          * Success: ok=True, source='hub_api', digests (set[str]),
+            top_digest (str), plat_digest (str), compressed_size (int),
+            created (str), version (''), labels ({}).
+          * Failure: ok=False, error (str), digests (empty set), labels ({}).
+      - Side Effects: Performs one read-only HTTPS GET request to hub.docker.com.
+
+    Example Output:
+      {
+          'ok': True,
+          'source': 'hub_api',
+          'digests': {'sha256:aaaa...', 'sha256:bbbb...'},
+          'top_digest': 'sha256:aaaa...',
+          'plat_digest': 'sha256:bbbb...',
+          'compressed_size': 492600000,
+          'created': '2026-11-30',
+          'version': '',
+          'labels': {},
+      }
+    """
+    # ------------------------------------------------------------------
+    # Step 1: Query Docker Hub public tag metadata endpoint over HTTPS
+    # ------------------------------------------------------------------
     url = f'https://hub.docker.com/v2/repositories/{ns}/{repo}/tags/{tag}'
     req = urllib.request.Request(url, headers={'User-Agent': f'dockver/{VERSION}'})
     try:
@@ -847,8 +1750,13 @@ def inspect_dockerhub_web_api(ns: str, repo: str, tag: str, plat: str) -> dict:
     except urllib.error.HTTPError as e:
         return {'ok': False, 'error': f'hub HTTP {e.code}', 'digests': set(), 'labels': {}}
     except Exception as e:
+        # Fail-open: return structured error on DNS, TLS, timeout, or JSON
+        # failure so inspect_upstream_image() can attempt registry fallback.
         return {'ok': False, 'error': f'hub err: {str(e)[:24]}', 'digests': set(), 'labels': {}}
 
+    # ------------------------------------------------------------------
+    # Step 2: Extract manifest-list and host-platform digests + size/date
+    # ------------------------------------------------------------------
     digests = set()
     top_digest = data.get('digest') or ''
     if top_digest:
@@ -883,6 +1791,50 @@ def inspect_dockerhub_web_api(ns: str, repo: str, tag: str, plat: str) -> dict:
 
 
 def inspect_upstream_manifest(image_ref: str, plat: str) -> dict:
+    """
+    Input:
+      - Parameters:
+          * image_ref (str): Upstream Docker/OCI image reference.
+          * plat (str): Target OCI platform string (e.g. 'linux/amd64').
+      - External Sources:
+          * Subprocess: ['docker', 'buildx', 'imagetools', 'inspect',
+            '--format', '{{json .Manifest}}', image_ref] (25s timeout; queries
+            remote OCI registry via Docker CLI credentials).
+
+    Objective:
+      Inspect an upstream OCI manifest or manifest list without pulling image
+      layers, used for non-Docker-Hub registries (ghcr.io, lscr.io, quay.io,
+      private registries) and as a fallback when Docker Hub web API fails.
+      Processing rules:
+        1. Run 'docker buildx imagetools inspect' with a 25s timeout and map
+           timeouts or HTTP 429 rate limits into concise error strings.
+        2. Parse JSON manifest output and collect both the top-level digest and
+           the host-platform child manifest digest.
+
+    Output:
+      - Return (dict): Structured upstream manifest dict:
+          * Success: ok=True, source='registry_v2', digests (set[str]),
+            top_digest (str), plat_digest (str), created (''), version (''),
+            labels ({}).
+          * Failure: ok=False, error (str), digests (empty set), labels ({}).
+      - Side Effects: Spawns read-only 'docker buildx imagetools inspect'
+        subprocess (shell=False) making network requests to the target registry.
+
+    Example Output:
+      {
+          'ok': True,
+          'source': 'registry_v2',
+          'digests': {'sha256:1111...', 'sha256:2222...'},
+          'top_digest': 'sha256:1111...',
+          'plat_digest': 'sha256:2222...',
+          'created': '',
+          'version': '',
+          'labels': {},
+      }
+    """
+    # ------------------------------------------------------------------
+    # Step 1: Query remote registry manifest via docker buildx imagetools
+    # ------------------------------------------------------------------
     try:
         r = subprocess.run(
             ['docker', 'buildx', 'imagetools', 'inspect', '--format', '{{json .Manifest}}', image_ref],
@@ -898,6 +1850,9 @@ def inspect_upstream_manifest(image_ref: str, plat: str) -> dict:
             msg = 'rate limited (429)'
         return {'ok': False, 'error': msg, 'digests': set(), 'labels': {}}
 
+    # ------------------------------------------------------------------
+    # Step 2: Parse manifest JSON and extract top + host-platform digests
+    # ------------------------------------------------------------------
     try:
         manifest = json.loads(r.stdout.strip()) if r.stdout.strip() else {}
     except json.JSONDecodeError:
@@ -932,7 +1887,32 @@ def inspect_upstream_manifest(image_ref: str, plat: str) -> dict:
 
 
 def enrich_upstream_config(image_ref: str, plat: str, upstream: dict) -> dict:
-    """Best-effort fetch of upstream OCI labels + created date."""
+    """
+    Input:
+      - Parameters:
+          * image_ref (str): Non-Docker-Hub upstream image reference.
+          * plat (str): Target OCI platform string (e.g. 'linux/amd64').
+          * upstream (dict): Existing ok=True upstream dict from
+            inspect_upstream_manifest() to enrich in place.
+      - External Sources:
+          * Subprocess: ['docker', 'buildx', 'imagetools', 'inspect',
+            '--format', '{{json .Image}}', image_ref] (15s timeout).
+
+    Objective:
+      Best-effort fetch of upstream OCI image config (created date, version
+      label, and full labels map) for non-Docker-Hub images whose digest
+      differs from the local image. Fails open on timeout, non-zero exit, or
+      malformed JSON by returning upstream unchanged.
+
+    Output:
+      - Return (dict): The enriched (or unchanged on fallback) upstream dict.
+      - Side Effects: Mutates upstream dict in place ('created', 'version',
+        'labels') and spawns a read-only 'docker buildx imagetools inspect'
+        subprocess (shell=False).
+
+    Example Output:
+      {'ok': True, 'source': 'registry_v2', 'created': '2026-11-30', 'version': 'v1.120.0', 'labels': {...}, ...}
+    """
     try:
         r = subprocess.run(
             ['docker', 'buildx', 'imagetools', 'inspect', '--format', '{{json .Image}}', image_ref],
@@ -972,6 +1952,42 @@ def enrich_upstream_config(image_ref: str, plat: str, upstream: dict) -> dict:
 
 
 def inspect_upstream_image(image_ref: str, plat: str, local: dict = None) -> dict:
+    """
+    Input:
+      - Parameters:
+          * image_ref (str): Image reference to inspect upstream.
+          * plat (str): Target OCI platform string (e.g. 'linux/amd64').
+          * local (dict | None): Local image inspection dict from
+            inspect_local_image() used to reuse local OCI metadata when digests
+            already match.
+      - External Sources:
+          * Remote HTTPS API (hub.docker.com) via inspect_dockerhub_web_api()
+            or remote OCI registry via inspect_upstream_manifest() and
+            enrich_upstream_config().
+
+    Objective:
+      Coordinate upstream version/digest resolution with zero Docker Hub pull
+      quota usage.
+      Processing rules:
+        1. Route Docker Hub refs to inspect_dockerhub_web_api() first, falling
+           back to inspect_upstream_manifest() only if Hub web API fails.
+        2. Route non-Docker-Hub refs directly to inspect_upstream_manifest().
+        3. If local image digests intersect upstream digests, copy local
+           created/version/labels immediately (avoiding extra network calls).
+        4. Never call enrich_upstream_config() on hub_api results so
+           registry-1.docker.io pull quota remains completely untouched; enrich
+           outdated non-Hub images via enrich_upstream_config().
+
+    Output:
+      - Return (dict): Upstream telemetry dict (ok, source, digests,
+        top_digest, plat_digest, created, version, labels, and optional
+        compressed_size or error).
+      - Side Effects: Performs HTTPS and/or read-only docker buildx registry
+        requests.
+
+    Example Output:
+      {'ok': True, 'source': 'hub_api', 'digests': {'sha256:...'}, 'top_digest': 'sha256:...', 'created': '2026-11-30', 'version': '2.11.7', 'labels': {...}}
+    """
     hub = parse_dockerhub_ref(image_ref)
     if hub is not None:
         up = inspect_dockerhub_web_api(hub[0], hub[1], hub[2], plat)
@@ -998,6 +2014,28 @@ def inspect_upstream_image(image_ref: str, plat: str, local: dict = None) -> dic
 
 
 def format_compact_ver(ver: str, digest: str, dt: str) -> str:
+    """
+    Input:
+      - Parameters:
+          * ver (str): OCI version label string (may be '').
+          * digest (str): Full or prefixed sha256 digest (may be '').
+          * dt (str): 'YYYY-MM-DD' build/push date string (may be '').
+      - External Sources: None.
+
+    Objective:
+      Produce the concise LOCAL/UPSTREAM table cell label: prefer explicit OCI
+      version label when available; otherwise show 10-char digest plus YY-MM-DD
+      date, or whichever non-empty identifier exists, falling back to '-'.
+
+    Output:
+      - Return (str): Compact version display string.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      '2.11.7'
+      'deadbeef12 (26-11-30)'
+      '-'
+    """
     if ver:
         return ver
     s = short_sha(digest, 10)
@@ -1007,6 +2045,65 @@ def format_compact_ver(ver: str, digest: str, dt: str) -> str:
 
 
 def check_item(item: dict, containers: dict, plat: str, upstream_cache: dict = None) -> dict:
+    """
+    Input:
+      - Parameters:
+          * item (dict): Normalized service descriptor from _parse_compose_dir()
+            or discover_host_services().
+          * containers (dict): Container index from get_running_containers().
+          * plat (str): Target OCI platform key (e.g. 'linux/amd64').
+          * upstream_cache (dict[str, dict] | None): Optional pre-fetched
+            image_ref -> upstream telemetry cache to avoid redundant queries.
+      - External Sources:
+          * System clock: datetime.now() for checked_at timestamp.
+          * Local Docker store via inspect_local_image().
+          * Upstream registry via inspect_upstream_image() when image is
+            unpinned and absent from upstream_cache.
+
+    Objective:
+      Combine Compose/standalone declaration, live container state, local
+      Docker image inspection, and upstream registry metadata into a complete
+      service telemetry record with an authoritative status verdict.
+      Processing rules:
+        1. Short-circuit YAML parse errors into status_code='error' ('PARSE ERR').
+        2. Match the live container (by explicit container_name, Compose
+           (project, service), (stack, service), or service name) and derive
+           state_code ('up', 'down', or 'none').
+        3. Inspect local image; if image_ref is '@sha256:' pinned, classify as
+           'not_pulled', 'restart' (running container image ID differs from
+           local image ID), or 'pinned' without contacting any registry.
+        4. For unpinned images, resolve upstream from cache or live query and
+           classify into 'error', 'not_pulled', 'update' (no digest overlap),
+           'restart' (running container lags pulled image), or 'current'.
+
+    Output:
+      - Return (dict): Shallow copy of item enriched with keys: checked_at,
+        container, state_code, state_text, local, local_short, upstream,
+        upstream_short, status_code, status_text.
+      - Side Effects: Runs read-only inspect_local_image() and, on cache miss,
+        inspect_upstream_image().
+
+    Example Output:
+      {
+          'id': 'caddy/caddy',
+          'stack': 'caddy',
+          'service': 'caddy',
+          'image': 'caddy:2-alpine',
+          'checked_at': '14:22:05',
+          'state_code': 'up',
+          'state_text': 'UP',
+          'status_code': 'current',
+          'status_text': 'CURRENT',
+          'local_short': '2.11.7',
+          'upstream_short': '2.11.7',
+          'local': {'present': True, ...},
+          'upstream': {'ok': True, ...},
+          'container': {'id': 'a1b2c3d4e5f6', 'running': True, ...},
+      }
+    """
+    # ------------------------------------------------------------------
+    # Step 1: Stamp check time and short-circuit Compose YAML parse errors
+    # ------------------------------------------------------------------
     res = dict(item)
     res['checked_at'] = datetime.now().strftime('%H:%M:%S')
     if item.get('parse_error'):
@@ -1023,6 +2120,9 @@ def check_item(item: dict, containers: dict, plat: str, upstream_cache: dict = N
         })
         return res
 
+    # ------------------------------------------------------------------
+    # Step 2: Match container runtime state and inspect local image store
+    # ------------------------------------------------------------------
     img_ref = item['image']
     is_pinned = '@sha256:' in img_ref
 
@@ -1052,6 +2152,9 @@ def check_item(item: dict, containers: dict, plat: str, upstream_cache: dict = N
     else:
         res['local_short'] = 'not pulled'
 
+    # ------------------------------------------------------------------
+    # Step 3: Handle @sha256-pinned images without remote registry queries
+    # ------------------------------------------------------------------
     if is_pinned:
         pin_sha = short_sha(img_ref, 10)
         res['upstream'] = {
@@ -1070,6 +2173,9 @@ def check_item(item: dict, containers: dict, plat: str, upstream_cache: dict = N
             res['status_text'] = 'PINNED'
         return res
 
+    # ------------------------------------------------------------------
+    # Step 4: Compare local digests vs. upstream digests for final status
+    # ------------------------------------------------------------------
     if upstream_cache is not None and img_ref in upstream_cache:
         upstream = upstream_cache[img_ref]
     else:
@@ -1106,17 +2212,94 @@ def check_item(item: dict, containers: dict, plat: str, upstream_cache: dict = N
 ################################################################################
 
 def _fmt_epoch_date(ts) -> str:
+    """
+    Input:
+      - Parameters:
+          * ts (int | float | str | None): Unix epoch timestamp in seconds
+            (from Docker /system/df image Created field).
+      - External Sources:
+          * Local timezone conversion: datetime.fromtimestamp().
+
+    Objective:
+      Convert a positive Unix epoch timestamp into a 'YYYY-MM-DD' date string,
+      failing open to '-' on non-positive, None, or out-of-range values.
+
+    Output:
+      - Return (str): Formatted 'YYYY-MM-DD' string or '-' on invalid input.
+      - Side Effects: None (pure function aside from local timezone lookup).
+
+    Example Output:
+      '2026-11-30'
+      '-'
+    """
     try:
         v = int(ts)
         if v > 0:
             return datetime.fromtimestamp(v).strftime('%Y-%m-%d')
     except Exception:
+        # Fail-open: malformed, None, or out-of-range epoch values display as
+        # '-' rather than aborting Docker storage hygiene parsing.
         pass
     return '-'
 
 
 def parse_docker_df(data: dict, volumes_skipped: bool = False) -> dict:
-    """Parse Docker Engine GET /system/df payload (modern ImageUsage or legacy keys)."""
+    """
+    Input:
+      - Parameters:
+          * data (dict): Decoded JSON payload returned by Docker Engine
+            GET /system/df (supports both modern ImageUsage/ContainerUsage/
+            VolumeUsage/BuildCacheUsage envelopes and legacy Images/Containers/
+            Volumes/BuildCache top-level arrays).
+          * volumes_skipped (bool): True when volume disk calculation was
+            bypassed due to /system/df timeout fallback (default False).
+      - External Sources: None.
+
+    Objective:
+      Normalize Docker Engine storage telemetry into a single hygiene summary
+      covering images (active, dangling, unused tagged), containers, local
+      volumes, and build cache, along with exact reclaimable byte totals.
+      Processing rules:
+        1. Reject non-dict payloads with ok=False.
+        2. Classify unattached images (Containers == 0) into dangling_images
+           (no non-'<none>:<none>' tags) and unused_images, computing unique
+           non-shared byte size and sorting largest first.
+        3. Aggregate container writable layers, local volume sizes/links (top 6
+           largest plus unattached volumes), and unused build cache entries.
+        4. Prefer Docker Engine summary counters when present, falling back to
+           accumulated item totals for legacy API responses.
+
+    Output:
+      - Return (dict): On error, {'ok': False, 'error': str}. On success, dict
+        with keys: ok, error, volumes_skipped, images_total, images_active,
+        images_size, images_reclaimable, dangling_images, unused_images,
+        dangling_bytes, unused_bytes, volumes_total, volumes_active,
+        volumes_unused, volumes_size, volumes_reclaimable, top_volumes,
+        unused_volumes, build_cache_total, build_cache_size,
+        build_cache_reclaimable, containers_total, containers_running,
+        containers_stopped, containers_rw_size, containers_reclaimable,
+        total_disk_bytes, total_reclaimable_bytes, safe_reclaimable_bytes.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      {
+          'ok': True,
+          'error': '',
+          'volumes_skipped': False,
+          'images_total': 3,
+          'images_active': 1,
+          'images_size': 10000000000,
+          'images_reclaimable': 6000000000,
+          'dangling_bytes': 2000000000,
+          'unused_bytes': 4000000000,
+          'total_disk_bytes': 69505000000,
+          'total_reclaimable_bytes': 7302000000,
+          'safe_reclaimable_bytes': 2300000000,
+      }
+    """
+    # ------------------------------------------------------------------
+    # Step 1: Validate payload and classify dangling vs. unused images
+    # ------------------------------------------------------------------
     if not isinstance(data, dict):
         return {'ok': False, 'error': 'Invalid Docker /system/df response'}
 
@@ -1178,7 +2361,9 @@ def parse_docker_df(data: dict, volumes_skipped: bool = False) -> dict:
         else (dangling_bytes + unused_bytes)
     )
 
-    # Containers
+    # ------------------------------------------------------------------
+    # Step 2: Aggregate container writable layers (running vs. stopped)
+    # ------------------------------------------------------------------
     ctr_usage = data.get('ContainerUsage') or {}
     raw_ctrs = ctr_usage.get('Items') if isinstance(ctr_usage.get('Items'), list) else (data.get('Containers') or [])
     ctrs_running = 0
@@ -1199,7 +2384,9 @@ def parse_docker_df(data: dict, volumes_skipped: bool = False) -> dict:
     containers_rw_size = int(ctr_usage.get('TotalSize')) if ctr_usage.get('TotalSize') is not None else ctrs_rw_calc
     containers_reclaimable = int(ctr_usage.get('Reclaimable')) if ctr_usage.get('Reclaimable') is not None else ctrs_rec_calc
 
-    # Volumes
+    # ------------------------------------------------------------------
+    # Step 3: Aggregate local volumes and rank largest / unattached
+    # ------------------------------------------------------------------
     vol_usage = data.get('VolumeUsage') or {}
     raw_vols = vol_usage.get('Items') if isinstance(vol_usage.get('Items'), list) else (data.get('Volumes') or [])
     vol_list = []
@@ -1235,7 +2422,9 @@ def parse_docker_df(data: dict, volumes_skipped: bool = False) -> dict:
     volumes_size = int(vol_usage.get('TotalSize')) if vol_usage.get('TotalSize') is not None else vol_size_calc
     volumes_reclaimable = int(vol_usage.get('Reclaimable')) if vol_usage.get('Reclaimable') is not None else vol_rec_calc
 
-    # Build cache
+    # ------------------------------------------------------------------
+    # Step 4: Aggregate build cache usage and compute combined totals
+    # ------------------------------------------------------------------
     bc_usage = data.get('BuildCacheUsage') or {}
     raw_bc = bc_usage.get('Items') if isinstance(bc_usage.get('Items'), list) else (data.get('BuildCache') or [])
     bc_size_calc = 0
@@ -1288,11 +2477,49 @@ def parse_docker_df(data: dict, volumes_skipped: bool = False) -> dict:
 
 
 def collect_docker_hygiene(timeout: float = 15.0, on_progress=None) -> dict:
-    """Query Docker Engine /system/df over unix socket with fast fallback if volume scan times out."""
+    """
+    Input:
+      - Parameters:
+          * timeout (float): Initial socket timeout in seconds for full
+            GET /system/df (default 15.0).
+          * on_progress (callable | None): Optional spinner progress callback
+            accepting (pct=..., detail=...).
+      - External Sources:
+          * Local Unix socket: /var/run/docker.sock (DOCKER_SOCK) via HTTP
+            GET /system/df and fallback GET /system/df?type=image&type=container&type=build-cache.
+
+    Objective:
+      Audit Docker Engine disk usage and stale artifacts without stalling
+      startup on hosts with huge multi-terabyte local volumes.
+      Processing rules:
+        1. Verify DOCKER_SOCK readability; return ok=False error dict if
+           inaccessible.
+        2. Request full /system/df within timeout and parse via parse_docker_df().
+        3. On socket/timeout expiry, automatically retry excluding volumes
+           (setting volumes_skipped=True) so image/cache/container hygiene still
+           succeeds quickly.
+        4. Fail open on any remaining socket, HTTP, or JSON error by returning
+           {'ok': False, 'error': ...}.
+
+    Output:
+      - Return (dict): Normalized hygiene summary from parse_docker_df(), or
+        {'ok': False, 'error': str} when /var/run/docker.sock is unavailable or
+        the query fails.
+      - Side Effects: Performs read-only HTTP GET over /var/run/docker.sock and
+        invokes on_progress() if provided.
+
+    Example Output:
+      {'ok': True, 'error': '', 'volumes_skipped': False, 'images_total': 22, 'total_disk_bytes': 26107000000, ...}
+      {'ok': False, 'error': 'Cannot access /var/run/docker.sock'}
+    """
+    # ------------------------------------------------------------------
+    # Step 1: Check socket access and define single-request Unix helper
+    # ------------------------------------------------------------------
     if not os.access(DOCKER_SOCK, os.R_OK):
         return {'ok': False, 'error': f'Cannot access {DOCKER_SOCK}'}
 
     def _query(path: str, t: float):
+        """Input: path (str), t (float) -> Objective: Issue GET request on DOCKER_SOCK and decode JSON response -> Output: parsed JSON dict."""
         conn = UnixHTTPConnection(DOCKER_SOCK, timeout=t)
         try:
             conn.request('GET', path)
@@ -1305,8 +2532,13 @@ def collect_docker_hygiene(timeout: float = 15.0, on_progress=None) -> dict:
             try:
                 conn.close()
             except Exception:
+                # Fail-open: ignore socket close errors during cleanup so the
+                # response payload or primary exception is preserved.
                 pass
 
+    # ------------------------------------------------------------------
+    # Step 2: Query full /system/df with automatic no-volume timeout fallback
+    # ------------------------------------------------------------------
     if on_progress:
         on_progress(pct=20, detail='docker /system/df')
     try:
@@ -1323,12 +2555,72 @@ def collect_docker_hygiene(timeout: float = 15.0, on_progress=None) -> dict:
                 on_progress(pct=95, detail='parsing storage')
             return parse_docker_df(data, volumes_skipped=True)
         except Exception as e2:
+            # Fail-open: surface fallback timeout/HTTP error in hygiene card
+            # instead of crashing the overall version scan.
             return {'ok': False, 'error': f'Docker df timeout: {e2}'}
     except Exception as e:
+        # Fail-open: record socket/daemon error explicitly so the UI renders an
+        # unavailable hygiene badge while Compose checks continue normally.
         return {'ok': False, 'error': str(e)}
 
 
 def collect_all(root_dir: Path = None, workers: int = 8, on_progress=None, host_wide: bool = False) -> dict:
+    """
+    Input:
+      - Parameters:
+          * root_dir (Path | None): Scoped stacks directory, or None for
+            host-wide discovery.
+          * workers (int): Maximum parallel threads for upstream registry
+            queries (default 8; pool uses workers + 1 to include hygiene).
+          * on_progress (callable | None): Optional progress callback receiving
+            (pct=..., detail=...).
+          * host_wide (bool): Force host-wide discovery even if root_dir is
+            non-None (default False).
+      - External Sources:
+          * Docker containers via get_running_containers().
+          * Local filesystem Compose files via discover_host_services() or
+            discover_services().
+          * Local Docker images via inspect_local_image().
+          * Remote registries via inspect_upstream_image() and Docker storage
+            via collect_docker_hygiene().
+          * System clock: datetime.now() for updated_at.
+
+    Objective:
+      Run a complete end-to-end scan of all target services and Docker storage
+      hygiene with deduplicated upstream queries executed concurrently in a
+      ThreadPoolExecutor.
+      Processing rules:
+        1. Snapshot containers and discover services (host-wide or scoped).
+        2. Deduplicate unpinned, error-free image references and inspect their
+           local images once each.
+        3. Fan out upstream registry checks alongside collect_docker_hygiene()
+           concurrently, reporting live percentage progress as each completes.
+        4. Combine cached upstream results with per-service container/local
+           checks via check_item() and assemble the root telemetry envelope.
+
+    Output:
+      - Return (dict): Complete telemetry state with keys:
+          * root_dir (Path | None), root_label (str), host_wide (bool),
+            discovered_roots (list[str]), platform (str),
+            services (list[dict]), hygiene (dict), updated_at (str).
+      - Side Effects: Spawns worker threads, read-only Docker CLI/socket calls,
+        HTTPS registry metadata requests, and invokes on_progress().
+
+    Example Output:
+      {
+          'root_dir': Path('/home/hu5h/docker'),
+          'root_label': '/home/hu5h/docker (host-wide)',
+          'host_wide': True,
+          'discovered_roots': ['/home/hu5h/docker'],
+          'platform': 'linux/amd64',
+          'services': [{'id': 'caddy/caddy', 'status_code': 'current', ...}],
+          'hygiene': {'ok': True, 'total_disk_bytes': 24600000000, ...},
+          'updated_at': '2026-12-19 12:00:00',
+      }
+    """
+    # ------------------------------------------------------------------
+    # Step 1: Snapshot live containers and discover target services
+    # ------------------------------------------------------------------
     if on_progress:
         on_progress(pct=5, detail='host containers & compose stacks' if (host_wide or root_dir is None) else 'compose files & containers')
     containers = get_running_containers()
@@ -1346,6 +2638,9 @@ def collect_all(root_dir: Path = None, workers: int = 8, on_progress=None, host_
         root_label = str(root_dir)
     plat = host_platform_key()
 
+    # ------------------------------------------------------------------
+    # Step 2: Deduplicate unpinned images and inspect local image store
+    # ------------------------------------------------------------------
     local_by_img = {}
     unique_imgs = []
     seen = set()
@@ -1358,6 +2653,9 @@ def collect_all(root_dir: Path = None, workers: int = 8, on_progress=None, host_
             unique_imgs.append(img)
             local_by_img[img] = inspect_local_image(img)
 
+    # ------------------------------------------------------------------
+    # Step 3: Fan out upstream queries and Docker storage df concurrently
+    # ------------------------------------------------------------------
     total_work = len(unique_imgs) + 1
     pending_imgs = OrderedDict((img, img.split('/')[-1].split('@')[0][:22]) for img in unique_imgs)
     if on_progress:
@@ -1384,6 +2682,9 @@ def collect_all(root_dir: Path = None, workers: int = 8, on_progress=None, host_
             if on_progress:
                 on_progress(pct=12 + int((completed / max(1, total_work)) * 84), detail=f'{done_lbl} ({completed}/{total_work})')
 
+    # ------------------------------------------------------------------
+    # Step 4: Evaluate each service item and build telemetry envelope
+    # ------------------------------------------------------------------
     results = [check_item(it, containers, plat, upstream_cache=upstream_cache) for it in items]
     if on_progress:
         on_progress(pct=100, detail='done')
@@ -1401,7 +2702,43 @@ def collect_all(root_dir: Path = None, workers: int = 8, on_progress=None, host_
 
 
 def refresh_services(telemetry: dict, item_ids: list, on_progress=None):
-    """Fast refresh for one or more service IDs."""
+    """
+    Input:
+      - Parameters:
+          * telemetry (dict): Existing telemetry dict returned by collect_all()
+            whose 'services' entries and 'updated_at' timestamp will be updated.
+          * item_ids (list[str]): Service IDs (e.g. ['nextcloud/nextcloud']) to
+            re-check against local Docker and upstream registries.
+          * on_progress (callable | None): Optional progress callback receiving
+            (pct=..., detail=...).
+      - External Sources:
+          * Docker containers via get_running_containers().
+          * Local Docker images via inspect_local_image().
+          * Remote registries via inspect_upstream_image().
+          * System clock: datetime.now() for telemetry['updated_at'].
+
+    Objective:
+      Perform a fast targeted refresh for only the specified service IDs after
+      a pull, recreate, restart, or manual single-service/stack re-check
+      without rescanning untouched stacks.
+      Processing rules:
+        1. Snapshot containers and filter telemetry['services'] to item_ids.
+        2. Deduplicate unpinned images among targets and query upstream in
+           parallel (up to 6 worker threads).
+        3. Replace matching service records in telemetry['services'] via
+           check_item() and update telemetry['updated_at'].
+
+    Output:
+      - Return (None): Mutates telemetry in place.
+      - Side Effects: Updates telemetry['services'] and telemetry['updated_at'],
+        spawns read-only Docker/registry probes, and invokes on_progress().
+
+    Example Output:
+      None  # telemetry['services'] entries for item_ids refreshed in place
+    """
+    # ------------------------------------------------------------------
+    # Step 1: Snapshot containers and collect unique target images
+    # ------------------------------------------------------------------
     if on_progress:
         on_progress(pct=10, detail='containers & local images')
     containers = get_running_containers()
@@ -1420,6 +2757,9 @@ def refresh_services(telemetry: dict, item_ids: list, on_progress=None):
             unique_imgs.append(img)
             local_by_img[img] = inspect_local_image(img)
 
+    # ------------------------------------------------------------------
+    # Step 2: Query upstream manifests/metadata concurrently for targets
+    # ------------------------------------------------------------------
     pending_imgs = OrderedDict((img, img.split('/')[-1].split('@')[0][:22]) for img in unique_imgs)
     if on_progress and unique_imgs:
         on_progress(pct=15, detail=f'{next(iter(pending_imgs.values()))} (0/{len(unique_imgs)})')
@@ -1436,6 +2776,9 @@ def refresh_services(telemetry: dict, item_ids: list, on_progress=None):
             if on_progress:
                 on_progress(pct=15 + int((completed / max(1, len(unique_imgs))) * 80), detail=f'{done_lbl} ({completed}/{len(unique_imgs)})')
 
+    # ------------------------------------------------------------------
+    # Step 3: Re-evaluate matching service items in place
+    # ------------------------------------------------------------------
     for idx, r in enumerate(telemetry['services']):
         if r['id'] in id_set:
             base = {k: r.get(k) for k in ('id', 'stack', 'service', 'container_name', 'image', 'compose_file', 'stack_dir', 'compose_project', 'standalone', 'parse_error')}
@@ -1450,6 +2793,26 @@ def refresh_services(telemetry: dict, item_ids: list, on_progress=None):
 ################################################################################
 
 def short_child_name(stack: str, service: str) -> str:
+    """
+    Input:
+      - Parameters:
+          * stack (str): Stack directory name (e.g. 'immich').
+          * service (str): Compose service name (e.g. 'immich-server').
+      - External Sources: None.
+
+    Objective:
+      Strip a redundant '<stack>-' prefix (case-insensitive) from child service
+      names displayed beneath a stack folder so narrow overview columns stay
+      scannable while keeping the full name if stripping would leave empty text.
+
+    Output:
+      - Return (str): Shortened child service name.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      'server'  # short_child_name('immich', 'immich-server')
+      'cron'    # short_child_name('nextcloud', 'cron')
+    """
     prefix = stack.lower() + '-'
     if service.lower().startswith(prefix) and len(service) > len(prefix):
         return service[len(prefix):]
@@ -1457,6 +2820,27 @@ def short_child_name(stack: str, service: str) -> str:
 
 
 def service_label(r: dict) -> str:
+    """
+    Input:
+      - Parameters:
+          * r (dict): Service telemetry dict containing keys 'stack' and
+            'service'.
+      - External Sources: None.
+
+    Objective:
+      Produce a concise flat display label for a service row: omit the stack
+      prefix for '(standalone)' containers or single-service stacks where
+      stack == service (case-insensitive); otherwise format '<stack>/<short>'.
+
+    Output:
+      - Return (str): Compact display identifier for tables and step logs.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      'caddy'           # stack='caddy', service='caddy'
+      'ad-hoc-redis'    # stack='(standalone)', service='ad-hoc-redis'
+      'nextcloud/cron'  # stack='nextcloud', service='cron'
+    """
     st, sv = r['stack'], r['service']
     if st == '(standalone)' or st.lower() == sv.lower():
         return sv
@@ -1464,7 +2848,24 @@ def service_label(r: dict) -> str:
 
 
 def group_stacks(services: list) -> list:
-    """Group services by stack preserving order -> list of (stack_name, [svc, ...])."""
+    """
+    Input:
+      - Parameters:
+          * services (list[dict]): Ordered service telemetry dicts, each having
+            a 'stack' string key.
+      - External Sources: None.
+
+    Objective:
+      Group service telemetry records by stack name while preserving first-seen
+      stack order and original intra-stack service order for tree rendering.
+
+    Output:
+      - Return (list[tuple[str, list[dict]]]): List of (stack_name, svcs) pairs.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      [('caddy', [{'id': 'caddy/caddy', ...}]), ('nextcloud', [{'id': 'nextcloud/nextcloud', ...}, {'id': 'nextcloud/cron', ...}])]
+    """
     groups = OrderedDict()
     for r in services:
         groups.setdefault(r['stack'], []).append(r)
@@ -1472,6 +2873,49 @@ def group_stacks(services: list) -> list:
 
 
 def stack_aggregate(stack_name: str, svcs: list) -> dict:
+    """
+    Input:
+      - Parameters:
+          * stack_name (str): Stack name shared by svcs.
+          * svcs (list[dict]): Non-empty list of service telemetry records
+            belonging to stack_name.
+      - External Sources:
+          * Module theme globals: GREEN, YELLOW, GRAY, RED, CYAN, BOLD, RESET.
+
+    Objective:
+      Roll up per-service container states and version statuses into a single
+      folder-row aggregate descriptor with ANSI state/status badges and a
+      concise breakdown string.
+      Processing rules:
+        1. Count running containers (up_cnt) and each status category (update,
+           restart, error, pinned, current).
+        2. Color the state badge green if all UP, yellow if partially UP, gray
+           if 0 UP.
+        3. Prioritize aggregate status severity: ERR > UPD > RST > CURRENT.
+
+    Output:
+      - Return (dict): Aggregate stack record with keys: stack, services,
+        compose_file, up_cnt, upd_cnt, rst_cnt, err_cnt, state_badge,
+        status_badge, summary_text.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      {
+          'stack': 'nextcloud',
+          'services': [...],
+          'compose_file': '/home/hu5h/docker/nextcloud/docker-compose.yml',
+          'up_cnt': 1,
+          'upd_cnt': 2,
+          'rst_cnt': 0,
+          'err_cnt': 0,
+          'state_badge': '\\033[38;5;221m● 1/2 UP\\033[0m',
+          'status_badge': '\\033[38;5;221m\\033[1m■ 2 UPD\\033[0m',
+          'summary_text': '2 upd',
+      }
+    """
+    # ------------------------------------------------------------------
+    # Step 1: Tally container state and version status counters
+    # ------------------------------------------------------------------
     up_cnt = sum(1 for r in svcs if r.get('state_code') == 'up')
     upd_cnt = sum(1 for r in svcs if r['status_code'] == 'update')
     rst_cnt = sum(1 for r in svcs if r['status_code'] == 'restart')
@@ -1479,6 +2923,9 @@ def stack_aggregate(stack_name: str, svcs: list) -> dict:
     pin_cnt = sum(1 for r in svcs if r['status_code'] == 'pinned')
     cur_cnt = sum(1 for r in svcs if r['status_code'] == 'current')
 
+    # ------------------------------------------------------------------
+    # Step 2: Format aggregate ANSI badges and summary text
+    # ------------------------------------------------------------------
     if up_cnt == len(svcs):
         st_badge = f'{GREEN}● {up_cnt}/{len(svcs)} UP{RESET}'
     elif up_cnt > 0:
@@ -1518,10 +2965,40 @@ def stack_aggregate(stack_name: str, svcs: list) -> dict:
 
 def build_overview_entries(telemetry: dict, updates_only: bool, collapsed_stacks: set, interactive: bool) -> list:
     """
-    Build ordered list of rows for Level 0 Overview:
-      - ('service', svc_obj, {'tree': None | 'mid' | 'last'})
-      - ('folder', stack_agg_dict, {'collapsed': bool})
-      - ('update_all', outdated_list, {})   (interactive only, pinned at bottom)
+    Input:
+      - Parameters:
+          * telemetry (dict): Full telemetry dict containing 'services' and
+            optional 'hygiene'.
+          * updates_only (bool): If True, filter displayed services to
+            status_code in ('update', 'restart', 'error').
+          * collapsed_stacks (set[str]): Stack names currently folded by user.
+          * interactive (bool): If True, append the anchored 'update_all' and
+            'hygiene' bottom action rows.
+      - External Sources: None.
+
+    Objective:
+      Construct the flat, cursor-indexable list of rows for the Level 0
+      Overview table, expanding multi-service stacks into collapsible folder
+      headers + tree child rows ('mid'/'last') while rendering single-service
+      stacks flat.
+
+    Output:
+      - Return (list[tuple[str, Any, dict]]): Ordered entry tuples of shapes:
+          * ('service', svc_dict, {'tree': None | 'mid' | 'last'})
+          * ('folder', stack_agg_dict, {'collapsed': bool})
+          * ('update_all', outdated_list, {})   (interactive only)
+          * ('hygiene', hygiene_dict, {})       (interactive only)
+      - Side Effects: None (pure function).
+
+    Example Output:
+      [
+          ('service', {'id': 'caddy/caddy', ...}, {'tree': None}),
+          ('folder', {'stack': 'nextcloud', ...}, {'collapsed': False}),
+          ('service', {'id': 'nextcloud/nextcloud', ...}, {'tree': 'mid'}),
+          ('service', {'id': 'nextcloud/cron', ...}, {'tree': 'last'}),
+          ('update_all', [...], {}),
+          ('hygiene', {'ok': True, ...}, {}),
+      ]
     """
     all_svcs = telemetry['services']
     shown = [r for r in all_svcs if r['status_code'] in ('update', 'restart', 'error')] if updates_only else all_svcs
@@ -1557,11 +3034,49 @@ DOCKER_SOCK = '/var/run/docker.sock'
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
+    """HTTP/1.1 client transport bound to a local AF_UNIX stream socket (e.g. /var/run/docker.sock)."""
+
     def __init__(self, sock_path: str, timeout: float = 300):
+        """
+        Input:
+          - Parameters:
+              * sock_path (str): Filesystem path to the Unix domain socket.
+              * timeout (float): Socket I/O timeout in seconds (default 300).
+          - External Sources: None.
+
+        Objective:
+          Initialize an HTTPConnection targeting 'localhost' while storing the
+          Unix socket path used by connect().
+
+        Output:
+          - Return (None): Initializes instance attributes.
+          - Side Effects: Sets self.sock_path and parent HTTPConnection state.
+
+        Example Output:
+          UnixHTTPConnection('/var/run/docker.sock', timeout=15.0)
+        """
         super().__init__('localhost', timeout=timeout)
         self.sock_path = sock_path
 
     def connect(self):
+        """
+        Input:
+          - Parameters: None (uses self.sock_path and self.timeout).
+          - External Sources:
+              * Local Unix domain socket at self.sock_path.
+
+        Objective:
+          Open an AF_UNIX SOCK_STREAM socket, apply self.timeout, connect to
+          self.sock_path, and bind it to self.sock for HTTP/1.1 requests.
+
+        Output:
+          - Return (None): Populates self.sock on success; raises OSError on
+            connection failure.
+          - Side Effects: Opens a local Unix domain socket connection.
+
+        Example Output:
+          None  # self.sock connected to /var/run/docker.sock
+        """
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(self.timeout)
         sock.connect(self.sock_path)
@@ -1570,15 +3085,48 @@ class UnixHTTPConnection(http.client.HTTPConnection):
 
 def get_registry_auth_header(image_ref: str):
     """
-    Read basic auth from ~/.docker/config.json if present for image's registry.
-    Returns (header_b64_or_None, use_cli_fallback_bool).
+    Input:
+      - Parameters:
+          * image_ref (str): Docker image reference whose target registry host
+            will be matched against ~/.docker/config.json.
+      - External Sources:
+          * File (optional, read-only): ~/.docker/config.json (UTF-8 JSON).
+
+    Objective:
+      Construct the base64-encoded X-Registry-Auth JSON header required by
+      Docker Engine POST /images/create when static basic-auth credentials are
+      stored in ~/.docker/config.json.
+      Processing rules:
+        1. Return (None, False) if ~/.docker/config.json does not exist, fails
+           to parse, or delegates credentials to external credsStore /
+           credHelpers.
+        2. Resolve the registry host (defaulting implicit Docker Hub refs to
+           'https://index.docker.io/v1/') and look up its 'auth' entry.
+        3. Decode username:password strictly in memory and base64-encode the
+           Docker Engine auth JSON payload; fail open to (None, False) on
+           malformed base64 or missing ':' separator.
+
+    Output:
+      - Return (tuple[str | None, bool]): (x_registry_auth_b64_or_None,
+        use_cli_fallback_bool).
+      - Side Effects: Read-only read of ~/.docker/config.json; credentials are
+        never logged or printed.
+
+    Example Output:
+      ('eyJ1c2VybmFtZSI6IC4uLn0=', False)
+      (None, False)
     """
+    # ------------------------------------------------------------------
+    # Step 1: Load ~/.docker/config.json and skip external cred helpers
+    # ------------------------------------------------------------------
     cfg_path = os.path.expanduser('~/.docker/config.json')
     if not os.path.isfile(cfg_path):
         return None, False
     try:
         cfg = json.loads(Path(cfg_path).read_text(encoding='utf-8', errors='ignore'))
     except Exception:
+        # Fail-open: unreadable or malformed ~/.docker/config.json falls back
+        # to unauthenticated pull rather than crashing the pull step.
         return None, False
 
     if cfg.get('credsStore') or cfg.get('credHelpers'):
@@ -1589,7 +3137,9 @@ def get_registry_auth_header(image_ref: str):
     if not auths:
         return None, False
 
-    # Identify registry host
+    # ------------------------------------------------------------------
+    # Step 2: Match target registry host and encode X-Registry-Auth header
+    # ------------------------------------------------------------------
     ref = image_ref.split('@', 1)[0]
     first = ref.split('/', 1)[0]
     if '.' in first or ':' in first or first == 'localhost':
@@ -1612,11 +3162,34 @@ def get_registry_auth_header(image_ref: str):
         payload = json.dumps({'username': user, 'password': pwd, 'serveraddress': reg_host}).encode('utf-8')
         return base64.b64encode(payload).decode('ascii'), False
     except Exception:
+        # Fail-open: invalid base64 or missing username:password delimiter
+        # falls back to unauthenticated pull without leaking raw auth data.
         return None, False
 
 
 def split_image_tag(image_ref: str):
-    """Split image_ref into (fromImage, tag) for Docker Engine /images/create API."""
+    """
+    Input:
+      - Parameters:
+          * image_ref (str): Docker image reference (may contain registry port
+            like 'localhost:5000/app:v2', tag, or '@sha256:...' digest).
+      - External Sources: None.
+
+    Objective:
+      Split image_ref into (fromImage, tag) query parameters expected by Docker
+      Engine POST /images/create without confusing registry host ports (':5000')
+      for image tags. Pinned '@sha256:' references return (image_ref, '');
+      untagged references default tag to 'latest'.
+
+    Output:
+      - Return (tuple[str, str]): (fromImage, tag) pair.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      ('nginx', 'latest')
+      ('localhost:5000/app', 'v2')
+      ('redis:7@sha256:cccc...', '')
+    """
     if '@sha256:' in image_ref:
         return image_ref, ''
     last_slash = image_ref.rfind('/')
@@ -1627,6 +3200,25 @@ def split_image_tag(image_ref: str):
 
 
 def fmt_rate(bps: float) -> str:
+    """
+    Input:
+      - Parameters:
+          * bps (float): Transfer throughput in bytes per second.
+      - External Sources: None.
+
+    Objective:
+      Format download throughput into a readable B/s, KB/s, or MB/s string for
+      the live pull progress card, clamping non-positive rates to '0.0 MB/s'.
+
+    Output:
+      - Return (str): Formatted throughput string.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      '11.4 MB/s'
+      '512 KB/s'
+      '0.0 MB/s'
+    """
     if bps <= 0:
         return '0.0 MB/s'
     if bps >= 1024 * 1024:
@@ -1637,6 +3229,26 @@ def fmt_rate(bps: float) -> str:
 
 
 def fmt_bytes_precise(b: int) -> str:
+    """
+    Input:
+      - Parameters:
+          * b (int): Byte count (values <= 0 return '0 B').
+      - External Sources: None.
+
+    Objective:
+      Format byte counts with higher precision than fmt_size() (2 decimals for
+      GB, 1 decimal for MB, whole numbers for KB/B) for storage hygiene audits,
+      pre-pull download estimates, and live transfer counters.
+
+    Output:
+      - Return (str): Human-readable binary byte size string.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      '2.34 GB'
+      '469.8 MB'
+      '0 B'
+    """
     if b <= 0:
         return '0 B'
     if b >= 1024 ** 3:
@@ -1649,6 +3261,27 @@ def fmt_bytes_precise(b: int) -> str:
 
 
 def fmt_elapsed(sec: float) -> str:
+    """
+    Input:
+      - Parameters:
+          * sec (float): Elapsed wall-clock seconds (negative values clamped to
+            0.0).
+      - External Sources: None.
+
+    Objective:
+      Format elapsed task durations compactly for the live execution header and
+      completion summary: '04.1s' under 60s, '1m 14.2s' under 1h, and
+      '1h 01m 05s' at or above 3600s.
+
+    Output:
+      - Return (str): Formatted elapsed duration string.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      '00.0s'
+      '1m 14.2s'
+      '1h 01m 05s'
+    """
     sec = max(0.0, float(sec))
     if sec >= 3600.0:
         h = int(sec // 3600)
@@ -1663,13 +3296,78 @@ def fmt_elapsed(sec: float) -> str:
 
 
 def render_progress_bar(pct: float, width: int = 24) -> str:
+    """
+    Input:
+      - Parameters:
+          * pct (float): Percentage complete (clamped into [0.0, 100.0]).
+          * width (int): Total bar width in terminal cells (default 24).
+      - External Sources:
+          * Module theme globals: CYAN, DARK_GRAY, RESET.
+
+    Objective:
+      Render a fixed-width single-cell block progress bar ('█' filled in CYAN,
+      '░' remaining in DARK_GRAY) for live pull byte telemetry.
+
+    Output:
+      - Return (str): ANSI-styled progress bar string of visible width 'width'.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      '\\033[38;5;117m████████████\\033[38;5;238m░░░░░░░░░░░░\\033[0m'
+    """
     pct = max(0.0, min(100.0, pct))
     filled = int(round((pct / 100.0) * width))
     return f'{CYAN}{"█" * filled}{DARK_GRAY}{"░" * (width - filled)}{RESET}'
 
 
 def diagnose_error(err_text: str, image: str = '', compose_file: str = '') -> dict:
-    """Classify a pull/compose failure into SOLVABLE / COMPOSE MISTAKE / TRANSIENT + exact fix."""
+    """
+    Input:
+      - Parameters:
+          * err_text (str): Raw error message captured from Docker Engine HTTP
+            response or subprocess output.
+          * image (str): Associated Docker image reference (default '').
+          * compose_file (str): Associated Compose file path (default '').
+      - External Sources:
+          * Module theme globals: YELLOW, RED, CYAN.
+
+    Objective:
+      Classify a pull, recreate, or prune error into an actionable diagnostic
+      record distinguishing user-solvable host issues ('SOLVABLE'), Compose
+      configuration errors ('COMPOSE MISTAKE'), transient network glitches
+      ('TRANSIENT'), or generic 'UNKNOWN' errors, with concrete remediation
+      commands.
+      Processing rules:
+        1. Match rate-limit (429/toomanyrequests) and auth (401/403/denied)
+           errors as SOLVABLE.
+        2. Match missing manifest/tag (404), host port conflicts, and Compose
+           YAML/schema errors as COMPOSE MISTAKE (is_compose_bug=True).
+        3. Match disk full ('no space left on device') as SOLVABLE and network
+           timeouts/5xx/EOF as TRANSIENT; fall back to UNKNOWN with raw excerpt.
+
+    Output:
+      - Return (dict): Diagnosis record with keys:
+          * category (str): 'SOLVABLE' | 'COMPOSE MISTAKE' | 'TRANSIENT' | 'UNKNOWN'.
+          * cat_col (str): ANSI color code for the category badge.
+          * title (str): Short root-cause headline used for grouping failures.
+          * is_compose_bug (bool): True only when Compose config needs fixing.
+          * cause (str): Plain-English explanation of the root cause.
+          * fixes (list[str]): Ordered remediation steps.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      {
+          'category': 'SOLVABLE',
+          'cat_col': '\\033[38;5;221m',
+          'title': 'Docker Hub Anonymous Pull Rate Limit (429 Too Many Requests)',
+          'is_compose_bug': False,
+          'cause': 'NOT a docker-compose mistake! ...',
+          'fixes': ['Permanent fix (free): ...'],
+      }
+    """
+    # ------------------------------------------------------------------
+    # Step 1: Check registry rate-limit and authentication errors
+    # ------------------------------------------------------------------
     low = (err_text or '').lower()
     if '429' in low or 'toomanyrequests' in low or 'rate limit' in low:
         return {
@@ -1696,6 +3394,10 @@ def diagnose_error(err_text: str, image: str = '', compose_file: str = '') -> di
                 f'Or verify the repository name is public in {compose_file or "compose file"}.',
             ],
         }
+
+    # ------------------------------------------------------------------
+    # Step 2: Check Compose / tag / disk / port configuration errors
+    # ------------------------------------------------------------------
     if 'manifest unknown' in low or 'not found' in low or 'name unknown' in low or '404' in low:
         return {
             'category': 'COMPOSE MISTAKE',
@@ -1741,6 +3443,10 @@ def diagnose_error(err_text: str, image: str = '', compose_file: str = '') -> di
                 f'Validate manually with `docker compose -f {compose_file} config`.',
             ],
         }
+
+    # ------------------------------------------------------------------
+    # Step 3: Check transient network errors or return generic fallback
+    # ------------------------------------------------------------------
     if any(k in low for k in ('timeout', 'timed out', 'temporary failure', 'no such host', 'connection reset', 'eof', '502', '503', '504')):
         return {
             'category': 'TRANSIENT',
@@ -1765,6 +3471,26 @@ def diagnose_error(err_text: str, image: str = '', compose_file: str = '') -> di
 
 
 def clean_stream_line(raw: str) -> str:
+    """
+    Input:
+      - Parameters:
+          * raw (str): Raw output line from a streaming subprocess (may include
+            carriage returns '\\r' and ANSI escape codes).
+      - External Sources:
+          * Module regex constant ANSI_RE.
+
+    Objective:
+      Sanitize a streaming subprocess line by taking the final carriage-return
+      segment, stripping ANSI CSI sequences, and trimming outer whitespace so
+      the live log tail stays clean inside fixed-width card rows.
+
+    Output:
+      - Return (str): Cleaned single-line plain string (may be '').
+      - Side Effects: None (pure function).
+
+    Example Output:
+      'Container caddy Started'
+    """
     s = raw.replace('\r', '\n').splitlines()
     text = s[-1] if s else ''
     return ANSI_RE.sub('', text).strip()
@@ -1772,11 +3498,59 @@ def clean_stream_line(raw: str) -> str:
 
 def run_streaming_steps(steps: list, title: str, layout: dict):
     """
-    Execute pull (via /var/run/docker.sock JSON stream for real bytes/MB/s/progress bar)
-    and compose up/restart steps while rendering a live mdamn-style execution card.
+    Input:
+      - Parameters:
+          * steps (list[dict]): Ordered execution plan entries built by
+            build_action_steps_and_meta() or build_hygiene_action_meta(). Each
+            dict specifies 'kind' ('pull'|'compose'|'prune'), 'label', 'cmd',
+            and optional 'note', 'image', 'compose_file', 'key', 'depends_on'.
+          * title (str): Header title rendered in the live execution card.
+          * layout (dict): Layout dictionary from compute_layout() providing
+            'inner_w'.
+      - External Sources:
+          * Local Docker socket: /var/run/docker.sock (POST /images/create)
+            when R/W accessible for 'pull' steps.
+          * Subprocess execution: step['cmd'] via subprocess.Popen (shell=False,
+            COMPOSE_ANSI=never) for compose/prune steps or socket fallback.
+          * Terminal stdout: sys.stdout (live full-screen redraws).
+          * Wall clock: time.time(), time.sleep(0.5) on completion.
 
-    Returns: (all_ok: bool, summary_msg: str, failure_records: list[dict], total_dl_bytes: int)
+    Objective:
+      Execute a multi-step pull, recreate, restart, or cleanup workflow while
+      streaming real-time progress to the terminal so no operation ever looks
+      stalled.
+      Processing rules:
+        1. Render a thread-safe live card (draw()) showing cumulative elapsed
+           time, scrolling step checklist, live byte/MB/s transfer meter, layer
+           counters, and rolling 10-line output tail.
+        2. Route 'pull' steps over /var/run/docker.sock JSON event streams with
+           an 80ms background Braille ticker thread, computing rolling 3-second
+           download throughput and per-layer states.
+        3. Route non-pull steps (or pulls without socket access) through
+           non-blocking Popen + select() line streaming.
+        4. Track failed step keys so dependent 'compose' up -d steps are
+           automatically skipped if their pull fails; classify every failure
+           via diagnose_error() and return a structured summary tuple.
+
+    Output:
+      - Return (tuple[bool, str, list[dict], int]):
+          * all_ok (bool): True iff zero steps failed.
+          * summary_msg (str): One-line completion or failure banner.
+          * failure_records (list[dict]): Structured failure records with
+            label, image, compose_file, error, and diag dict.
+          * total_dl_bytes (int): Cumulative downloaded layer bytes across the
+            session.
+      - Side Effects: Pulls Docker images, recreates/restarts containers, or
+        prunes Docker resources according to steps; writes ANSI frames to
+        sys.stdout.
+
+    Example Output:
+      (True, 'Completed 2 steps in 04.6s · Downloaded 48.2 MB.', [], 50541363)
+      (False, '1 failure(s) in 02.1s — press f to view failure report & solutions.', [{'label': 'caddy (pull)', ...}], 0)
     """
+    # ------------------------------------------------------------------
+    # Step 1: Initialize shared execution state, step statuses, and locks
+    # ------------------------------------------------------------------
     inner_w = layout['inner_w']
     indent = '  '
     step_states  = ['queued'] * len(steps)   # queued | running | ok | fail | skipped
@@ -1789,9 +3563,14 @@ def run_streaming_steps(steps: list, title: str, layout: dict):
     spin_i = 0
     draw_lock = threading.Lock()
 
+    # ------------------------------------------------------------------
+    # Step 2: Define live execution card renderer and socket/CLI runners
+    # ------------------------------------------------------------------
     def draw(cur_idx: int, cur_elapsed: float, dl_info: dict = None):
+        """Input: cur_idx, cur_elapsed, dl_info -> Objective: Render live step checklist, transfer bar, and output tail to stdout under draw_lock -> Output: None."""
         nonlocal spin_i
         with draw_lock:
+            # Step 2a: Render card header and sliding 9-step checklist window
             spin = SPINNER_FRAMES[spin_i % len(SPINNER_FRAMES)]
             spin_i += 1
             total_elapsed = max(0.0, time.time() - session_t0)
@@ -1829,7 +3608,7 @@ def run_streaming_steps(steps: list, title: str, layout: dict):
                     tail = f'{DARK_GRAY}queued{RESET}'
                 lines.append(render_full_span_row(f'  {icon} {WHITE if st == "running" else GRAY}{lbl:<28}{RESET}  {tail}', inner_w, DARK_GRAY, indent))
 
-            # Live Download Progress Meter (bytes, %, MB/s, layers)
+            # Step 2b: Render transfer progress meter, rolling output tail, and flush
             lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
             if dl_info:
                 cur_b = dl_info['dl_cur']
@@ -1879,7 +3658,9 @@ def run_streaming_steps(steps: list, title: str, layout: dict):
             sys.stdout.flush()
 
     def run_socket_pull(idx: int, step: dict):
+        """Input: idx (int), step (dict) -> Objective: Stream POST /images/create JSON layer events over DOCKER_SOCK with live byte/speed ticker -> Output: (ok, err_msg, dl_bytes, elapsed)."""
         nonlocal total_session_bytes
+        # Step 2c: Build /images/create query path, optional auth header, and ticker state
         image_ref = step['image']
         from_img, tag = split_image_tag(image_ref)
         auth_b64, _ = get_registry_auth_header(image_ref)
@@ -1904,6 +3685,7 @@ def run_streaming_steps(steps: list, title: str, layout: dict):
         pull_done  = threading.Event()
 
         def make_dl_info(now: float):
+            """Input: now (float) -> Objective: Snapshot layer byte totals, 3s rolling speed, and per-state layer counts under state_lock -> Output: dl_info dict."""
             with state_lock:
                 dl_cur = sum(v[0] for v in layers_dl.values())
                 dl_tot = sum(v[1] for v in layers_dl.values())
@@ -1925,10 +3707,12 @@ def run_streaming_steps(steps: list, title: str, layout: dict):
             }
 
         def _pull_ticker():
+            """Input: None -> Objective: Keep Braille spinner and elapsed timer animating at 80ms cadence during quiet socket intervals -> Output: None."""
             while not pull_done.wait(0.08):
                 now_t = time.time()
                 draw(idx, now_t - t0, make_dl_info(now_t))
 
+        # Step 2d: Stream JSON layer progress lines from Docker Engine socket
         draw(idx, 0.0, make_dl_info(t0))
         ticker = threading.Thread(target=_pull_ticker, daemon=True)
         ticker.start()
@@ -1941,6 +3725,8 @@ def run_streaming_steps(steps: list, title: str, layout: dict):
                 try:
                     err_msg = json.loads(body).get('message', body)
                 except Exception:
+                    # Fail-open: non-JSON HTTP error body falls back to raw
+                    # text or status code so the diagnosis card still has text.
                     err_msg = body or f'HTTP {resp.status}'
                 return False, err_msg.strip(), 0, time.time() - t0
 
@@ -2014,6 +3800,9 @@ def run_streaming_steps(steps: list, title: str, layout: dict):
             total_session_bytes += dl_bytes
             return True, '', dl_bytes, elapsed
         except Exception as e:
+            # Fail-closed on step: record exact socket/stream exception as a
+            # failed pull so dependent compose up -d steps are skipped and the
+            # error is diagnosed in the failure report.
             return False, str(e), 0, time.time() - t0
         finally:
             pull_done.set()
@@ -2021,9 +3810,13 @@ def run_streaming_steps(steps: list, title: str, layout: dict):
             try:
                 conn.close()
             except Exception:
+                # Fail-open: ignore socket close errors during teardown so the
+                # pull status return value is never masked.
                 pass
 
     def run_cli_step(idx: int, step: dict):
+        """Input: idx (int), step (dict) -> Objective: Run step['cmd'] via non-blocking Popen + select() while streaming output lines -> Output: (ok, err_summary, 0, elapsed)."""
+        # Step 2e: Launch subprocess with COMPOSE_ANSI=never and non-blocking stdout
         t0 = time.time()
         draw(idx, 0.0, None)
         step_lines = []
@@ -2038,6 +3831,7 @@ def run_streaming_steps(steps: list, title: str, layout: dict):
             os.set_blocking(fd_out, False)
             partial = ''
             last_draw = 0.0
+            # Step 2f: Poll stdout at 80ms cadence until process exits and drain remainder
             while True:
                 rlist, _, _ = select.select([fd_out], [], [], 0.08)
                 if rlist:
@@ -2065,6 +3859,8 @@ def run_streaming_steps(steps: list, title: str, layout: dict):
                     try:
                         rem = proc.stdout.read() or ''
                     except Exception:
+                        # Fail-open: trailing pipe read after process exit may
+                        # raise on closed/non-blocking fd; retain lines already read.
                         rem = ''
                     partial += rem
                     for ln in re.split(r'[\r\n]+', partial):
@@ -2077,6 +3873,7 @@ def run_streaming_steps(steps: list, title: str, layout: dict):
             try:
                 proc.stdout.close()
             except Exception:
+                # Fail-open: ignore pipe close error after process has exited.
                 pass
             elapsed = time.time() - t0
             draw(idx, elapsed, None)
@@ -2085,8 +3882,13 @@ def run_streaming_steps(steps: list, title: str, layout: dict):
             err_summary = ' | '.join(step_lines[-3:]) if step_lines else f'exit code {rc}'
             return False, err_summary, 0, elapsed
         except Exception as e:
+            # Fail-closed on step: report spawn/IO error as a failed step so
+            # dependent steps are skipped and surfaced in failure diagnosis.
             return False, str(e), 0, time.time() - t0
 
+    # ------------------------------------------------------------------
+    # Step 3: Execute steps in order, enforcing pull -> compose dependencies
+    # ------------------------------------------------------------------
     use_socket = os.access(DOCKER_SOCK, os.R_OK | os.W_OK)
 
     for idx, step in enumerate(steps):
@@ -2126,6 +3928,9 @@ def run_streaming_steps(steps: list, title: str, layout: dict):
             })
         draw(idx, elapsed, None)
 
+    # ------------------------------------------------------------------
+    # Step 4: Pause briefly on final frame and return session summary
+    # ------------------------------------------------------------------
     total_elapsed = max(0.0, time.time() - session_t0)
     time.sleep(0.5)
     dl_suffix = f' · Downloaded {fmt_bytes_precise(total_session_bytes)}' if total_session_bytes > 0 else ''
@@ -2139,6 +3944,34 @@ def run_streaming_steps(steps: list, title: str, layout: dict):
 ################################################################################
 
 def get_service_actions(r: dict) -> list:
+    """
+    Input:
+      - Parameters:
+          * r (dict): Service telemetry dict (checks 'compose_file' to
+            distinguish Compose-managed services from standalone containers).
+      - External Sources: None.
+
+    Objective:
+      Return the ordered Level 1 action menu for a single service or standalone
+      container. Standalone containers (empty compose_file) omit 'pull_up'
+      because docker compose cannot recreate a 'docker run' container in place.
+
+    Output:
+      - Return (list[tuple[str, str]]): List of (action_key, display_label)
+        pairs ending with ('back', '[b] Back to Overview').
+      - Side Effects: None (pure function).
+
+    Example Output:
+      [
+          ('pull', '[p] Pull Upstream Image Only (no restart)'),
+          ('pull_up', '[u] Pull & Recreate Container (apply update)'),
+          ('restart', '[s] Restart / Recreate Service Container'),
+          ('toggle_logs', '[l] Toggle Recent Container Logs (last 20 lines)'),
+          ('toggle_raw', '[i] Toggle Full OCI Labels & Digests'),
+          ('recheck', '[r] Re-check This Service Against Upstream'),
+          ('back', '[b] Back to Overview'),
+      ]
+    """
     if not r.get('compose_file'):
         return [
             ('pull',         '[p] Pull Upstream Image Only (no restart)'),
@@ -2160,6 +3993,31 @@ def get_service_actions(r: dict) -> list:
 
 
 def get_stack_actions(agg: dict) -> list:
+    """
+    Input:
+      - Parameters:
+          * agg (dict): Stack aggregate dict from stack_aggregate() containing
+            'stack' and 'compose_file'.
+      - External Sources: None.
+
+    Objective:
+      Return the ordered Level 1 action menu for a multi-service stack folder,
+      omitting Compose-driven 'stack_update' when the folder represents
+      '(standalone)' containers without a Compose file.
+
+    Output:
+      - Return (list[tuple[str, str]]): List of (action_key, display_label)
+        pairs ending with ('back', '[b] Back to Overview').
+      - Side Effects: None (pure function).
+
+    Example Output:
+      [
+          ('stack_pull', '[p] Pull All Images in nextcloud/ (no restart)'),
+          ('stack_update', '[u] Smart Update nextcloud/ (pull all · recreate running only)'),
+          ('stack_recheck', '[r] Re-check All Services in nextcloud/ Upstream'),
+          ('back', '[b] Back to Overview'),
+      ]
+    """
     if not agg.get('compose_file'):
         return [
             ('stack_pull',    f'[p] Pull All Images in {agg["stack"]}/ (no restart)'),
@@ -2175,6 +4033,36 @@ def get_stack_actions(agg: dict) -> list:
 
 
 def get_hygiene_actions(hyg: dict) -> list:
+    """
+    Input:
+      - Parameters:
+          * hyg (dict): Parsed Docker storage hygiene dict from
+            parse_docker_df() (or empty dict if unavailable).
+      - External Sources: None.
+
+    Objective:
+      Build the ordered Level 1 cleanup action menu annotated with current
+      dangling image, unused tagged image, build cache, and unattached volume
+      counts and reclaimable byte sizes.
+
+    Output:
+      - Return (list[tuple[str, str]]): List of 7 (action_key, display_label)
+        entries covering prune_dangling, prune_unused_images,
+        prune_build_cache, prune_safe_all, prune_volumes, hygiene_refresh, and
+        back.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      [
+          ('prune_dangling', '[d] Prune Dangling Images Only (1 <none> · 1.86 GB)'),
+          ('prune_unused_images', '[i] Prune All Unused Images (1 dangling + 1 unused · 5.59 GB)'),
+          ('prune_build_cache', '[b] Prune Unused Build Cache (286.1 MB)'),
+          ('prune_safe_all', '[x] Safe Cleanup (Dangling Images + Build Cache)'),
+          ('prune_volumes', '[v] Prune Unused Local Volumes (1 unattached · 953.7 MB)'),
+          ('hygiene_refresh', '[r] Refresh Storage & Stale Telemetry'),
+          ('back', '[Esc] Back to Overview'),
+      ]
+    """
     dang_n = len(hyg.get('dangling_images') or [])
     unus_n = len(hyg.get('unused_images') or [])
     bc_sz  = hyg.get('build_cache_reclaimable', 0)
@@ -2195,7 +4083,42 @@ def get_hygiene_actions(hyg: dict) -> list:
 
 
 def build_hygiene_action_meta(act_key: str, hyg: dict) -> dict:
-    """Build Level 2 Action Checkpoint metadata & streaming steps for Docker cleanup actions."""
+    """
+    Input:
+      - Parameters:
+          * act_key (str): Hygiene cleanup action identifier
+            ('prune_dangling', 'prune_unused_images', 'prune_build_cache',
+            'prune_safe_all', or 'prune_volumes').
+          * hyg (dict): Parsed Docker hygiene dict from parse_docker_df().
+      - External Sources:
+          * Module theme globals: GREEN, YELLOW, RED, RESET.
+
+    Objective:
+      Build the Level 2 Action Checkpoint specification (title, risk badge,
+      command preview, plain-English explanation, impact summary, and exact
+      argv step list) for a Docker storage prune operation. Returns {} for
+      unknown action keys.
+
+    Output:
+      - Return (dict): Checkpoint metadata dict with keys title, risk, cmd_str,
+        info, impact, steps (list[dict]), refresh_ids (empty list), or {} if
+        act_key is unrecognized.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      {
+          'title': 'Prune Dangling Images (1 untagged · ~1.86 GB)',
+          'risk': '\\033[38;5;150m■ SAFE — Removes untagged <none>:<none> layers only\\033[0m',
+          'cmd_str': 'docker image prune -f',
+          'info': 'Deletes orphaned untagged image layers ...',
+          'impact': 'Zero downtime. No containers or named images are affected.',
+          'steps': [{'kind': 'prune', 'label': 'docker image prune', 'note': 'removing dangling <none> images', 'cmd': ['docker', 'image', 'prune', '-f']}],
+          'refresh_ids': [],
+      }
+    """
+    # ------------------------------------------------------------------
+    # Step 1: Format live reclaimable counts and byte estimates
+    # ------------------------------------------------------------------
     dang_n = len(hyg.get('dangling_images') or [])
     unus_n = len(hyg.get('unused_images') or [])
     im_rec = fmt_bytes_precise(hyg.get('images_reclaimable', 0))
@@ -2204,6 +4127,9 @@ def build_hygiene_action_meta(act_key: str, hyg: dict) -> dict:
     vol_n  = hyg.get('volumes_unused', 0)
     vol_s  = fmt_bytes_precise(hyg.get('volumes_reclaimable', 0))
 
+    # ------------------------------------------------------------------
+    # Step 2: Construct risk-labeled checkpoint metadata and argv steps
+    # ------------------------------------------------------------------
     if act_key == 'prune_dangling':
         return {
             'title': f'Prune Dangling Images ({dang_n} untagged · ~{dang_s})',
@@ -2267,7 +4193,54 @@ def build_hygiene_action_meta(act_key: str, hyg: dict) -> dict:
 
 
 def build_action_steps_and_meta(act_key: str, target_obj) -> dict:
-    """Build checkpoint metadata + deduplicated streaming step list with download size estimates."""
+    """
+    Input:
+      - Parameters:
+          * act_key (str): Action identifier:
+              - Single service: 'pull', 'pull_up', 'restart'
+              - Stack folder: 'stack_pull', 'stack_update'
+              - Global batch: 'update_all_smart', 'update_all_pull'
+          * target_obj (dict | list[dict]): Service telemetry dict (single
+            service), stack aggregate dict (stack action), or list of outdated
+            service dicts (batch update).
+      - External Sources:
+          * Module theme globals: GREEN, YELLOW, RESET.
+
+    Objective:
+      Translate a user-selected action into a Level 2 confirmation checkpoint
+      descriptor and an ordered, dependency-linked list of streaming execution
+      steps.
+      Processing rules:
+        1. For single services, emit 'docker pull' / 'docker compose pull',
+           optional dependent 'docker compose up -d', or 'docker restart' for
+           standalone containers without a Compose file.
+        2. For stack actions, skip '@sha256:' pinned images, deduplicate shared
+           images, and in 'stack_update' recreate only currently running
+           services.
+        3. For batch Update All, deduplicate pulls across services sharing an
+           image, sum estimated compressed download bytes, link each Compose
+           'up -d' step via depends_on='pull:<image>' so failed pulls skip
+           recreation, and leave stopped/standalone containers untouched.
+
+    Output:
+      - Return (dict): Checkpoint metadata with keys title, risk, cmd_str,
+        info, impact, steps (list[dict]), refresh_ids (list[str]), and
+        total_est_bytes (int, batch actions only), or {} for unknown act_key.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      {
+          'title': 'Update All Outdated Services (2 services · 1 pulls)',
+          'risk': '\\033[38;5;221m■ BATCH UPDATE — 1 running pull+recreate · 1 stopped pull only\\033[0m',
+          'cmd_str': 'Pull 1 unique image(s) -> recreate 1 running (skip recreate if pull fails)',
+          'steps': [{'kind': 'pull', 'key': 'pull:nextcloud:35', ...}, {'kind': 'compose', 'depends_on': 'pull:nextcloud:35', ...}],
+          'refresh_ids': ['nextcloud/nextcloud', 'nextcloud/cron'],
+          'total_est_bytes': 492600000,
+      }
+    """
+    # ------------------------------------------------------------------
+    # Step 1: Single-service actions (pull, pull_up, restart / standalone)
+    # ------------------------------------------------------------------
     if act_key in ('pull', 'pull_up', 'restart'):
         r = target_obj
         cf, svc, img = r['compose_file'], r['service'], r['image']
@@ -2325,7 +4298,9 @@ def build_action_steps_and_meta(act_key: str, target_obj) -> dict:
             'refresh_ids': [r['id']],
         }
 
-    # Stack folder actions
+    # ------------------------------------------------------------------
+    # Step 2: Stack folder actions (deduplicated pulls + running up -d)
+    # ------------------------------------------------------------------
     if act_key in ('stack_pull', 'stack_update'):
         agg = target_obj
         cf = agg['compose_file']
@@ -2373,7 +4348,9 @@ def build_action_steps_and_meta(act_key: str, target_obj) -> dict:
             'refresh_ids': [s['id'] for s in svcs],
         }
 
-    # Global Update All actions (deduplicated pulls + skip up-d on pull failure!)
+    # ------------------------------------------------------------------
+    # Step 3: Global Update All batch actions (deduplicated & safe)
+    # ------------------------------------------------------------------
     if act_key in ('update_all_smart', 'update_all_pull'):
         outdated = target_obj
         steps = []
@@ -2439,6 +4416,31 @@ def build_action_steps_and_meta(act_key: str, target_obj) -> dict:
 
 
 def get_container_logs(r: dict, tail: int = 20) -> list:
+    """
+    Input:
+      - Parameters:
+          * r (dict): Service telemetry dict with optional 'container' subdict.
+          * tail (int): Maximum number of trailing non-empty log lines to
+            return (default 20).
+      - External Sources:
+          * Subprocess: ['docker', 'logs', '--tail', str(tail), <name>]
+            (10s timeout).
+
+    Objective:
+      Retrieve the last N non-empty stdout/stderr log lines for a service's
+      container to display inline in Level 1 Deep-Dive. Fails open with an
+      explanatory placeholder line if no container exists, logs are empty, or
+      'docker logs' errors/times out.
+
+    Output:
+      - Return (list[str]): Up to tail stripped log lines, or a 1-element
+        status placeholder list.
+      - Side Effects: Spawns read-only 'docker logs' subprocess (shell=False).
+
+    Example Output:
+      ['2026-12-19T12:00:01Z INFO server listening on :8080']
+      ['(No container exists for this service)']
+    """
     c = r.get('container')
     if not c or not c.get('name'):
         return ['(No container exists for this service)']
@@ -2448,6 +4450,8 @@ def get_container_logs(r: dict, tail: int = 20) -> list:
         lines = [ln.rstrip() for ln in combined.splitlines() if ln.strip()]
         return lines[-tail:] if lines else ['(No log output)']
     except Exception as e:
+        # Fail-open: return inline diagnostic text instead of crashing the
+        # interactive TUI when docker logs times out or the container vanished.
         return [f'(Could not read logs: {e})']
 
 
@@ -2456,6 +4460,28 @@ def get_container_logs(r: dict, tail: int = 20) -> list:
 ################################################################################
 
 def status_badge(r: dict) -> str:
+    """
+    Input:
+      - Parameters:
+          * r (dict): Service telemetry record containing 'status_code' (and
+            'status_text' for error fallback).
+      - External Sources:
+          * Module theme globals: GREEN, YELLOW, CYAN, BLUE, GRAY, RED, BOLD,
+            RESET.
+
+    Objective:
+      Format a service's version verdict into a fixed-width, single-cell-glyph
+      ANSI badge ('■ CURRENT', '■ UPDATE', '■ RESTART', '■ PINNED',
+      '○ MISSING', or red '■ <status_text[:8]>').
+
+    Output:
+      - Return (str): ANSI-styled status badge string (<= 10 visible cells).
+      - Side Effects: None (pure function).
+
+    Example Output:
+      '\\033[38;5;150m■ CURRENT\\033[0m'
+      '\\033[38;5;221m\\033[1m■ UPDATE\\033[0m'
+    """
     sc = r['status_code']
     if sc == 'current':    return f'{GREEN}■ CURRENT{RESET}'
     if sc == 'update':     return f'{YELLOW}{BOLD}■ UPDATE{RESET}'
@@ -2466,6 +4492,26 @@ def status_badge(r: dict) -> str:
 
 
 def state_badge(r: dict) -> str:
+    """
+    Input:
+      - Parameters:
+          * r (dict): Service telemetry record containing optional 'state_code'
+            ('up', 'down', 'none') and 'state_text'.
+      - External Sources:
+          * Module theme globals: GREEN, GRAY, DARK_GRAY, RESET.
+
+    Objective:
+      Format a service's live container runtime state into a compact single-cell
+      ANSI badge ('● UP', '○ <state_text[:6]>', or '· NONE').
+
+    Output:
+      - Return (str): ANSI-styled container state badge string (<= 8 visible cells).
+      - Side Effects: None (pure function).
+
+    Example Output:
+      '\\033[38;5;150m● UP\\033[0m'
+      '\\033[38;5;238m· NONE\\033[0m'
+    """
     st = r.get('state_code', 'none')
     if st == 'up':   return f'{GREEN}● UP{RESET}'
     if st == 'down': return f'{GRAY}○ {r["state_text"][:6]}{RESET}'
@@ -2473,6 +4519,34 @@ def state_badge(r: dict) -> str:
 
 
 def compute_layout(term_cols: int) -> dict:
+    """
+    Input:
+      - Parameters:
+          * term_cols (int): Current terminal width in columns.
+      - External Sources: None.
+
+    Objective:
+      Compute the 5-column overview table geometry bounded cleanly between 84
+      and 108 outer columns (leaving 4 columns margin on wider terminals) so
+      every view renders with zero line-wrapping or border drift across 84,
+      108, and 140+ column viewports.
+
+    Output:
+      - Return (dict): Layout specification with keys:
+          * headers (list[str]): ['SERVICE', 'STATE', 'LOCAL', 'UPSTREAM', 'STATUS'].
+          * aligns (list[str]): Five 'left' alignment specifiers.
+          * widths (list[int]): Five column cell widths [w_svc, 8, w_loc, w_up, 10].
+          * inner_w (int): Exact inner box width between left/right '│' borders.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      {
+          'headers': ['SERVICE', 'STATE', 'LOCAL', 'UPSTREAM', 'STATUS'],
+          'aligns': ['left', 'left', 'left', 'left', 'left'],
+          'widths': [24, 8, 24, 24, 10],
+          'inner_w': 104,
+      }
+    """
     target_outer = max(84, min(108, term_cols - 4))
     inner_w = target_outer - 2
     avail = inner_w - 14
@@ -2495,6 +4569,25 @@ def compute_layout(term_cols: int) -> dict:
 
 
 def summary_counts(services: list) -> dict:
+    """
+    Input:
+      - Parameters:
+          * services (list[dict]): List of checked service records, each with a
+            'status_code' key.
+      - External Sources: None.
+
+    Objective:
+      Count services per status_code category ('current', 'update', 'restart',
+      'pinned', 'not_pulled', 'error') for the Level 0 Overview banner.
+
+    Output:
+      - Return (dict[str, int]): Counts keyed by status_code (always seeded
+        with all 6 standard categories initialized to 0).
+      - Side Effects: None (pure function).
+
+    Example Output:
+      {'current': 10, 'update': 2, 'restart': 0, 'pinned': 1, 'not_pulled': 0, 'error': 0}
+    """
     counts = {'current': 0, 'update': 0, 'restart': 0, 'pinned': 0, 'not_pulled': 0, 'error': 0}
     for r in services:
         counts[r['status_code']] = counts.get(r['status_code'], 0) + 1
@@ -2510,6 +4603,49 @@ def render_overview_card(
     interactive: bool = False,
     indent: str = '  ',
 ):
+    """
+    Input:
+      - Parameters:
+          * telemetry (dict): Full scan telemetry dict from collect_all().
+          * layout (dict): Table geometry from compute_layout().
+          * updates_only (bool): Filter grid to update/restart/error rows
+            (default False).
+          * collapsed_stacks (set[str] | None): Folded stack folder names.
+          * cursor_idx (int): Active selection index in interactive mode.
+          * interactive (bool): True for TUI mode (selection cursor, anchored
+            [a] Update All and [c] Storage & Cleanup bars, 2-row preview strip,
+            animated ncrush marker); False for static CLI table + footers.
+          * indent (str): Leading indentation spaces (default '  ').
+      - External Sources:
+          * Module theme globals: GREEN, YELLOW, CYAN, BLUE, GRAY, DARK_GRAY,
+            RED, WHITE, BG_SEL, BOLD, RESET.
+
+    Objective:
+      Render the complete Level 0 Overview rounded-box card with exact outer
+      alignment on every row.
+      Processing rules:
+        1. Build the top status banner and 5-column table header.
+        2. Render collapsible multi-service folder rows and flat/tree service
+           rows, tracking sel_line_idx for viewport scrolling.
+        3. In interactive mode, append anchored [a] Update All and [c] Storage
+           & Cleanup bars plus a 2-row contextual preview strip for the
+           selected row and an animated bottom-right ncrush marker.
+        4. In static mode, append an Updates Available summary list and compact
+           Docker storage hygiene footer plus a static dim ncrush marker.
+
+    Output:
+      - Return (tuple[list[str], int, list[tuple]]):
+          * lines: Exact-width rendered ANSI box lines.
+          * sel_line_idx: 0-based index of the currently selected line in lines.
+          * entries: Full ordered entry list returned by build_overview_entries().
+      - Side Effects: None (pure rendering function).
+
+    Example Output:
+      (['  ╭──────...──────╮', '  │ DOCKER — ... │', ...], 5, [('service', {...}, {'tree': None}), ...])
+    """
+    # ------------------------------------------------------------------
+    # Step 1: Compute counts, entries, banner, and 5-column table header
+    # ------------------------------------------------------------------
     if collapsed_stacks is None:
         collapsed_stacks = set()
 
@@ -2552,6 +4688,9 @@ def render_overview_card(
     lines.append(render_grid_row(hdr_cells, widths, aligns, DARK_GRAY, indent))
     lines.append(render_junction_line(widths, widths, '├', '┤', '─', DARK_GRAY, indent))
 
+    # ------------------------------------------------------------------
+    # Step 2: Render stack folders and service rows in the main grid
+    # ------------------------------------------------------------------
     grid_entries = [e for e in entries if e[0] not in ('update_all', 'hygiene')]
     update_all_entry = next((e for e in entries if e[0] == 'update_all'), None)
     hygiene_entry = next((e for e in entries if e[0] == 'hygiene'), None)
@@ -2605,7 +4744,9 @@ def render_overview_card(
                 ]
                 lines.append(render_grid_row(row_cells, widths, aligns, DARK_GRAY, indent, selected=is_sel))
 
-    # Interactive: bottom "Update All" + "Storage & Cleanup" action bars + 2-row Selected Preview Strip
+    # ------------------------------------------------------------------
+    # Step 3: Render interactive action bars + preview OR static footers
+    # ------------------------------------------------------------------
     if interactive:
         lines.append(render_junction_line(widths if grid_entries else [inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
 
@@ -2779,6 +4920,39 @@ def render_overview_card(
 
 
 def render_checkpoint_block(meta: dict, inner_w: int, checkpoint_btn: int, show_action_info: bool, indent: str = '  ', extra_lines: list = None):
+    """
+    Input:
+      - Parameters:
+          * meta (dict): Action checkpoint metadata from
+            build_action_steps_and_meta() or build_hygiene_action_meta() with
+            keys title, risk, cmd_str, info, impact.
+          * inner_w (int): Exact inner box width.
+          * checkpoint_btn (int): Focused button index (0=Yes, 1=No, 2=Info).
+          * show_action_info (bool): If True, render wrapped explanation and
+            impact rows above the button bar.
+          * indent (str): Leading indentation spaces (default '  ').
+          * extra_lines (list[str] | None): Optional extra detail rows (e.g.
+            batch update operations table) inserted before info text.
+      - External Sources:
+          * Module theme globals: DARK_GRAY, YELLOW, GRAY, WHITE, CYAN, GREEN,
+            RED, BG_SEL, BOLD, RESET.
+
+    Objective:
+      Render the reusable Level 2 Action Confirmation modal block showing risk
+      level, wrapped command preview, optional extra details, toggleable impact
+      explanation, the 3 confirmation buttons ([y], [n], [i]), and the closing
+      border with an animated ncrush marker.
+
+    Output:
+      - Return (tuple[list[str], int]):
+          * lines: Boxed ANSI lines ending with the bottom border.
+          * sel_offset: Line index offset of the interactive button row inside
+            lines.
+      - Side Effects: None (pure rendering function).
+
+    Example Output:
+      (['  ├──...──┤', '  │ Action Checkpoint: ... │', ..., '  ╰──...⬡─╯'], 9)
+    """
     lines = []
     lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
     lines.append(render_full_span_row(f'{BOLD}{YELLOW}Action Checkpoint: {meta["title"]}{RESET}', inner_w, DARK_GRAY, indent))
@@ -2830,6 +5004,46 @@ def render_focused_service_view(
     status_msg=None,
     indent: str = '  ',
 ):
+    """
+    Input:
+      - Parameters:
+          * r (dict): Checked service telemetry record.
+          * layout (dict): Layout specification from compute_layout().
+          * sub_idx (int): Highlighted Level 1 action menu index (default 0).
+          * show_logs (bool): If True, append the last 20 container log lines
+            via get_container_logs() (default False).
+          * show_raw (bool): If True, append full local/upstream digests and
+            sorted OCI labels (default False).
+          * l2_act (str | None): Active Level 2 checkpoint action key, or None.
+          * checkpoint_btn (int): Focused Level 2 button (0=Yes, 1=No, 2=Info).
+          * show_action_info (bool): Toggle Level 2 detail text (default True).
+          * status_msg (tuple[bool, str] | None): Optional (ok, message) banner.
+          * indent (str): Leading indentation spaces (default '  ').
+      - External Sources:
+          * Subprocess (when show_logs is True): 'docker logs' via
+            get_container_logs().
+          * Module theme globals: WHITE, DARK_GRAY, GRAY, CYAN, YELLOW, GREEN,
+            RED, BG_SEL, BOLD, RESET.
+
+    Objective:
+      Render the Level 1 Focused Service Inspector card comparing local vs.
+      upstream versions, digests, build dates, sizes, and OCI metadata, plus
+      either a Level 2 Action Checkpoint or the interactive action menu with
+      optional inline container logs and raw labels.
+
+    Output:
+      - Return (tuple[list[str], int]): (lines, sel_line_idx) where lines is
+        the list of exact-width ANSI box lines and sel_line_idx is the focused
+        row index.
+      - Side Effects: None when show_logs is False; spawns read-only 'docker
+        logs' subprocess when show_logs is True.
+
+    Example Output:
+      (['  ╭──────...──────╮', '  │ nextcloud/nextcloud │ ... │', ..., '  ╰──...⬡─╯'], 14)
+    """
+    # ------------------------------------------------------------------
+    # Step 1: Render service header, container info, and local vs. upstream
+    # ------------------------------------------------------------------
     inner_w = layout['inner_w']
     lines = []
     sel_line_idx = 0
@@ -2874,6 +5088,9 @@ def render_focused_service_view(
     ))
     lines.append(render_full_span_row(f'          {GRAY}Digest: {RESET} {GRAY}sha256:{up_dig}{RESET}', inner_w, DARK_GRAY, indent))
 
+    # ------------------------------------------------------------------
+    # Step 2: Render optional OCI summary labels, status banner, or L2 modal
+    # ------------------------------------------------------------------
     src_url = labels.get('org.opencontainers.image.source') or labels.get('org.opencontainers.image.url') or ''
     desc    = labels.get('org.opencontainers.image.description') or ''
     rev     = labels.get('org.opencontainers.image.revision') or ''
@@ -2895,6 +5112,9 @@ def render_focused_service_view(
         lines.extend(c_lines)
         return lines, sel_line_idx
 
+    # ------------------------------------------------------------------
+    # Step 3: Render Level 1 service actions plus optional logs & raw labels
+    # ------------------------------------------------------------------
     actions = get_service_actions(r)
     lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
     lines.append(render_full_span_row(
@@ -2940,6 +5160,37 @@ def render_focused_stack_view(
     status_msg=None,
     indent: str = '  ',
 ):
+    """
+    Input:
+      - Parameters:
+          * agg (dict): Stack aggregate dict from stack_aggregate().
+          * layout (dict): Layout specification from compute_layout().
+          * sub_idx (int): Highlighted Level 1 stack action index (default 0).
+          * l2_act (str | None): Active Level 2 checkpoint action key, or None.
+          * checkpoint_btn (int): Focused Level 2 button (0=Yes, 1=No, 2=Info).
+          * show_action_info (bool): Toggle Level 2 detail text (default True).
+          * status_msg (tuple[bool, str] | None): Optional (ok, message) banner.
+          * indent (str): Leading indentation spaces (default '  ').
+      - External Sources:
+          * Module theme globals: CYAN, GRAY, DARK_GRAY, WHITE, GREEN, RED,
+            BG_SEL, BOLD, RESET.
+
+    Objective:
+      Render the Level 1 Focused Stack card listing every child service with
+      its state, version status, and local -> upstream summary, followed by
+      either a Level 2 Action Checkpoint or stack-level actions.
+
+    Output:
+      - Return (tuple[list[str], int]): (lines, sel_line_idx) with exact outer
+        box alignment and bottom-right animated ncrush marker.
+      - Side Effects: None (pure rendering function).
+
+    Example Output:
+      (['  ╭──────...──────╮', '  │ ▾ nextcloud/ (2 services) ... │', ..., '  ╰──...⬡─╯'], 8)
+    """
+    # ------------------------------------------------------------------
+    # Step 1: Render stack header and per-service status list
+    # ------------------------------------------------------------------
     inner_w = layout['inner_w']
     lines = []
     sel_line_idx = 0
@@ -2967,6 +5218,9 @@ def render_focused_stack_view(
         lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
         lines.append(render_full_span_row(f'{GREEN if ok else RED}{BOLD}■ {msg}{RESET}', inner_w, DARK_GRAY, indent))
 
+    # ------------------------------------------------------------------
+    # Step 2: Render Level 2 checkpoint modal or Level 1 stack actions
+    # ------------------------------------------------------------------
     if l2_act is not None:
         meta = build_action_steps_and_meta(l2_act, agg)
         c_lines, c_off = render_checkpoint_block(meta, inner_w, checkpoint_btn, show_action_info, indent)
@@ -3001,6 +5255,38 @@ def render_update_all_checkpoint_view(
     show_action_info: bool = True,
     indent: str = '  ',
 ):
+    """
+    Input:
+      - Parameters:
+          * outdated (list[dict]): Services with status_code in ('update',
+            'restart').
+          * mode (str): Batch execution mode ('update_all_smart' or
+            'update_all_pull').
+          * layout (dict): Layout specification from compute_layout().
+          * checkpoint_btn (int): Focused Level 2 button (0=Yes, 1=No, 2=Info).
+          * show_action_info (bool): Toggle Level 2 impact details (default True).
+          * indent (str): Leading indentation spaces (default '  ').
+      - External Sources:
+          * Module theme globals: YELLOW, DARK_GRAY, WHITE, GRAY, GREEN, CYAN,
+            BOLD, RESET.
+
+    Objective:
+      Render the full-card Batch Update All confirmation checkpoint listing
+      every planned per-service operation (pull + recreate vs. pull only),
+      deduplicated download size estimates ('(shared img)' for duplicates), and
+      the [y]/[n]/[i] confirmation bar.
+
+    Output:
+      - Return (tuple[list[str], int]): (lines, sel_line_idx) ready for TUI
+        display.
+      - Side Effects: None (pure rendering function).
+
+    Example Output:
+      (['  ╭──────...──────╮', '  │ Batch Update All │ 2 outdated services ... │', ..., '  ╰──...⬡─╯'], 13)
+    """
+    # ------------------------------------------------------------------
+    # Step 1: Render batch header and planned per-service operations table
+    # ------------------------------------------------------------------
     inner_w = layout['inner_w']
     lines = []
     lines.append(render_junction_line([], [inner_w - 2], '╭', '╮', '─', DARK_GRAY, indent))
@@ -3032,6 +5318,9 @@ def render_update_all_checkpoint_view(
             f'{pad_cell(op, 19)}  {pad_cell(sz_s, 12)}  {GRAY}{r["local_short"]} -> {r["upstream_short"]}{RESET}'
         )
 
+    # ------------------------------------------------------------------
+    # Step 2: Attach Level 2 confirmation block and compute cursor offset
+    # ------------------------------------------------------------------
     meta = build_action_steps_and_meta(mode, outdated)
     c_lines, c_off = render_checkpoint_block(meta, inner_w, checkpoint_btn, show_action_info, indent, extra_lines=extra)
     sel_line_idx = len(lines) + c_off
@@ -3040,7 +5329,34 @@ def render_update_all_checkpoint_view(
 
 
 def render_failure_report_view(failures: list, layout: dict, indent: str = '  '):
-    """Render an actionable failure diagnosis & solutions card (groups identical root causes)."""
+    """
+    Input:
+      - Parameters:
+          * failures (list[dict]): Failure records emitted by
+            run_streaming_steps(), each containing label, error, and diag.
+          * layout (dict): Layout specification from compute_layout().
+          * indent (str): Leading indentation spaces (default '  ').
+      - External Sources:
+          * Module theme globals: RED, DARK_GRAY, WHITE, GRAY, GREEN, CYAN,
+            BOLD, RESET.
+
+    Objective:
+      Render a grouped Failure Diagnosis & Solutions card that consolidates
+      identical root causes (e.g. multiple 429 rate-limit failures) into one
+      clear verdict, affected-service list, wrapped cause, raw error excerpt,
+      and numbered remediation steps.
+
+    Output:
+      - Return (tuple[list[str], int]): (lines, 0) where lines is the list of
+        exact-width boxed ANSI lines.
+      - Side Effects: None (pure rendering function).
+
+    Example Output:
+      (['  ╭──────...──────╮', '  │ Failure Diagnosis & Solutions │ 1 failed step ... │', ..., '  ╰──...⬡─╯'], 0)
+    """
+    # ------------------------------------------------------------------
+    # Step 1: Render card header and group failures by root-cause title
+    # ------------------------------------------------------------------
     inner_w = layout['inner_w']
     lines = []
     lines.append(render_junction_line([], [inner_w - 2], '╭', '╮', '─', DARK_GRAY, indent))
@@ -3057,6 +5373,9 @@ def render_failure_report_view(failures: list, layout: dict, indent: str = '  ')
         title = f['diag']['title']
         grouped.setdefault(title, []).append(f)
 
+    # ------------------------------------------------------------------
+    # Step 2: Render wrapped diagnosis, raw error excerpt, and fix steps
+    # ------------------------------------------------------------------
     wrap_w = max(44, inner_w - 10)
     for title, items in grouped.items():
         diag = items[0]['diag']
@@ -3113,7 +5432,47 @@ def render_hygiene_view(
     interactive: bool = True,
     indent: str = '  ',
 ):
-    """Render Level 1 Docker Storage & Stale Image/Volume/Cache Hygiene card."""
+    """
+    Input:
+      - Parameters:
+          * hyg (dict): Parsed Docker storage hygiene dict from
+            parse_docker_df() (or error/empty dict).
+          * layout (dict): Layout specification from compute_layout().
+          * sub_idx (int): Highlighted Level 1 cleanup action index (default 0).
+          * l2_act (str | None): Active Level 2 prune checkpoint key, or None.
+          * checkpoint_btn (int): Focused Level 2 button (0=Yes, 1=No, 2=Info).
+          * show_action_info (bool): Toggle Level 2 detail text (default True).
+          * status_msg (tuple[bool, str] | None): Optional (ok, message) banner.
+          * interactive (bool): If True, append Level 2 modal or interactive
+            cleanup menu; if False, close card for static --hygiene output.
+          * indent (str): Leading indentation spaces (default '  ').
+      - External Sources:
+          * Module theme globals: CYAN, DARK_GRAY, RED, WHITE, YELLOW, GREEN,
+            GRAY, BG_SEL, BOLD, RESET.
+
+    Objective:
+      Render the Docker Storage & Stale Image/Volume/Cache Hygiene card.
+      Processing rules:
+        1. Short-circuit unavailable/error hygiene payloads into a compact
+           UNAVAILABLE diagnostic card.
+        2. Render the 4-row resource breakdown (Images, Volumes, BuildCache,
+           Containers) flagging reclaimable storage and timeout fallbacks.
+        3. Spotlight up to 8 stale/unused images and up to 5 largest local
+           volumes (highlighting >= 10 GB or unattached volumes).
+        4. Close cleanly in static mode, or append the Level 2 confirmation
+           modal / Level 1 cleanup action menu in interactive mode.
+
+    Output:
+      - Return (tuple[list[str], int]): (lines, sel_line_idx) with exact outer
+        alignment and bottom-right ncrush marker.
+      - Side Effects: None (pure rendering function).
+
+    Example Output:
+      (['  ╭──────...──────╮', '  │ Docker Storage & Cleanup │ Total: ... │', ..., '  ╰──...⬡─╯'], 22)
+    """
+    # ------------------------------------------------------------------
+    # Step 1: Handle unavailable hygiene state or render resource summary
+    # ------------------------------------------------------------------
     inner_w = layout['inner_w']
     lines = []
     sel_line_idx = 0
@@ -3178,7 +5537,9 @@ def render_hygiene_view(
         inner_w, DARK_GRAY, indent
     ))
 
-    # Stale & Unused Images list
+    # ------------------------------------------------------------------
+    # Step 2: Spotlight stale/unused images and largest local volumes
+    # ------------------------------------------------------------------
     stale_imgs = list(hyg.get('dangling_images') or []) + list(hyg.get('unused_images') or [])
     lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
     lines.append(render_full_span_row(
@@ -3230,6 +5591,9 @@ def render_hygiene_view(
         lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
         lines.append(render_full_span_row(f'{GREEN if ok else RED}{BOLD}■ {msg}{RESET}', inner_w, DARK_GRAY, indent))
 
+    # ------------------------------------------------------------------
+    # Step 3: Close static card, render L2 modal, or render cleanup menu
+    # ------------------------------------------------------------------
     if not interactive:
         lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=False))
         return lines, 0
@@ -3261,6 +5625,28 @@ def render_hygiene_view(
 
 
 def render_static(telemetry: dict, updates_only: bool = False):
+    """
+    Input:
+      - Parameters:
+          * telemetry (dict): Full telemetry payload from collect_all().
+          * updates_only (bool): Show only update/restart/error services
+            (default False).
+      - External Sources:
+          * Terminal width & TTY state: sys.stdout.isatty(),
+            shutil.get_terminal_size((108, 36)).
+
+    Objective:
+      Print a single non-interactive snapshot of the Level 0 Overview card to
+      stdout (clamping non-TTY piped width to at least 108 cols so redirected
+      output never wraps artificially) framed by blank padding lines.
+
+    Output:
+      - Return (None): Prints rendered card to stdout.
+      - Side Effects: Writes multi-line ANSI table to sys.stdout.
+
+    Example Output:
+      None  # prints boxed overview card with static dim ⬡ marker to stdout
+    """
     term_cols = shutil.get_terminal_size((108, 36)).columns if sys.stdout.isatty() else 108
     layout = compute_layout(max(108, term_cols) if not sys.stdout.isatty() else term_cols)
     lines, _, _ = render_overview_card(telemetry, layout, updates_only=updates_only, interactive=False, indent=' ')
@@ -3271,6 +5657,26 @@ def render_static(telemetry: dict, updates_only: bool = False):
 
 
 def render_hygiene_static(hyg: dict):
+    """
+    Input:
+      - Parameters:
+          * hyg (dict): Parsed Docker hygiene telemetry dict from
+            collect_docker_hygiene().
+      - External Sources:
+          * Terminal width & TTY state: sys.stdout.isatty(),
+            shutil.get_terminal_size((108, 36)).
+
+    Objective:
+      Print a single non-interactive Docker Storage & Cleanup card to stdout
+      for standalone 'dockver --hygiene' invocations.
+
+    Output:
+      - Return (None): Prints rendered hygiene card to stdout.
+      - Side Effects: Writes multi-line ANSI card to sys.stdout.
+
+    Example Output:
+      None  # prints boxed Docker Storage & Cleanup card to stdout
+    """
     term_cols = shutil.get_terminal_size((108, 36)).columns if sys.stdout.isatty() else 108
     layout = compute_layout(max(108, term_cols) if not sys.stdout.isatty() else term_cols)
     lines, _ = render_hygiene_view(hyg, layout, interactive=False, indent=' ')
@@ -3285,6 +5691,30 @@ def render_hygiene_static(hyg: dict):
 ################################################################################
 
 def _parse_key_from_fd(fd: int):
+    """
+    Input:
+      - Parameters:
+          * fd (int): Readable cbreak/raw terminal file descriptor with at
+            least one byte pending.
+      - External Sources:
+          * Terminal input stream via os.read(fd, 1) and select.select().
+
+    Objective:
+      Decode a single keypress or ANSI/VT100 escape sequence (arrows, PgUp,
+      PgDn, bare ESC, Enter, Space, Backspace, Ctrl-C, or literal character)
+      from a cbreak TTY file descriptor using 40ms inter-byte escape timeouts.
+
+    Output:
+      - Return (str): Canonical key token ('UP', 'DOWN', 'LEFT', 'RIGHT',
+        'PGUP', 'PGDN', 'ESC', 'ENTER', 'SPACE', 'BACKSPACE', 'CTRL_C', or
+        single UTF-8 character).
+      - Side Effects: Consumes 1 to 4 bytes from fd.
+
+    Example Output:
+      'UP'
+      'ENTER'
+      'q'
+    """
     ch = os.read(fd, 1).decode('utf-8', errors='ignore')
     if ch == '\x1b':
         rlist2, _, _ = select.select([fd], [], [], 0.04)
@@ -3311,6 +5741,27 @@ def _parse_key_from_fd(fd: int):
 
 
 def read_key(timeout: float = 0.5):
+    """
+    Input:
+      - Parameters:
+          * timeout (float): Maximum seconds to block waiting for stdin input
+            (default 0.5).
+      - External Sources:
+          * Terminal input stream: sys.stdin (fileno, select.select, os.read).
+
+    Objective:
+      Wait up to timeout seconds for a single keypress on stdin and decode it
+      via _parse_key_from_fd(), returning None on timeout.
+
+    Output:
+      - Return (str | None): Decoded key token from _parse_key_from_fd(), or
+        None if no input arrived within timeout.
+      - Side Effects: Reads from sys.stdin when input is available.
+
+    Example Output:
+      'DOWN'
+      None
+    """
     fd = sys.stdin.fileno()
     rlist, _, _ = select.select([fd], [], [], timeout)
     if not rlist:
@@ -3319,6 +5770,35 @@ def read_key(timeout: float = 0.5):
 
 
 def read_key_pulsed(timeout: float = 0.5, marker_pos=None, term_size=None):
+    """
+    Input:
+      - Parameters:
+          * timeout (float): Total poll window in seconds before returning None
+            (default 0.5).
+          * marker_pos (tuple[int, int] | None): Optional 1-based (row, col)
+            location of the ncrush ⬡/⬢ border marker to animate in place.
+          * term_size (tuple[int, int] | None): Previous (cols, rows) tuple
+            used to detect terminal resize events.
+      - External Sources:
+          * Terminal streams & size: sys.stdin, sys.stdout,
+            shutil.get_terminal_size(), time.monotonic().
+
+    Objective:
+      Poll stdin in 60ms slices (~16.6 fps) so the bottom-right ncrush marker
+      breathes smoothly via surgical 1-cell CSI CUP writes while remaining
+      instantly responsive to keypresses and window resizes.
+
+    Output:
+      - Return (str | None): Decoded key token, 'RESIZE' if terminal dimensions
+        changed, or None when timeout expires.
+      - Side Effects: Writes 1-cell ANSI cursor-position + ncrush_sig() updates
+        to sys.stdout when marker_pos is provided; reads from sys.stdin on input.
+
+    Example Output:
+      'ENTER'
+      'RESIZE'
+      None
+    """
     fd = sys.stdin.fileno()
     deadline = time.monotonic() + timeout
     tick = 0.06
@@ -3338,6 +5818,29 @@ def read_key_pulsed(timeout: float = 0.5, marker_pos=None, term_size=None):
 
 
 def build_breadcrumb(focus, l2_act):
+    """
+    Input:
+      - Parameters:
+          * focus (tuple[str, Any] | None): Active Level 1 focus tuple: None
+            (Overview), ('service', id), ('folder', stack), ('update_all', mode),
+            ('hygiene', None), or ('failures', None).
+          * l2_act (str | None): Active Level 2 action checkpoint key, or None.
+      - External Sources:
+          * Module theme globals: CYAN, GRAY, YELLOW, DARK_GRAY, BOLD, RESET.
+
+    Objective:
+      Build the top-bar navigation breadcrumb trail (e.g.
+      'Overview ❯ nextcloud/nextcloud ❯ pull_up') highlighting the currently
+      active drill-down depth.
+
+    Output:
+      - Return (str): ANSI-styled breadcrumb string joined by ' ❯ '.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      '\\033[38;5;117mOverview\\033[0m'
+      '\\033[38;5;245mOverview\\033[0m \\033[38;5;238m❯\\033[0m \\033[38;5;117m\\033[1mStorage & Cleanup\\033[0m'
+    """
     crumbs = [f'{CYAN if focus is None else GRAY}Overview{RESET}']
     if focus is not None:
         ftype, fid = focus
@@ -3359,6 +5862,52 @@ def build_breadcrumb(focus, l2_act):
 
 
 def run_interactive(telemetry: dict, updates_only: bool = False, workers: int = 8):
+    """
+    Input:
+      - Parameters:
+          * telemetry (dict): Initial scan telemetry dict from collect_all().
+          * updates_only (bool): Initial updates-only filter toggle (default False).
+          * workers (int): Parallel worker count reused on interactive 'r'
+            full rescan (default 8).
+      - External Sources:
+          * Terminal TTY & signals: sys.stdin (termios, tty.setcbreak),
+            sys.stdout (alternate screen ESC[?1049h/l, cursor hide/show),
+            shutil.get_terminal_size(), signal.SIGINT / signal.SIGTERM.
+          * Docker Engine & registries (triggered interactively via
+            run_streaming_steps(), refresh_services(), collect_all(), and
+            collect_docker_hygiene()).
+
+    Objective:
+      Run the interactive alternate-screen TUI event loop implementing
+      progressive drill-down (Level 0 Overview -> Level 1 Service/Stack/
+      Hygiene/Failures -> Level 2 Action Checkpoint -> Live Streaming Execution).
+      Processing rules:
+        1. Initialize navigation state, save termios attributes, and install
+           SIGINT/SIGTERM cleanup handlers that always restore terminal mode
+           and exit the alternate screen.
+        2. Enter alternate screen + cbreak mode and loop: render the active
+           view, clamp viewport scroll_offset around selected_line_idx, flush
+           to stdout, and await pulsed keypress/resize input.
+        3. Dispatch keys by active view depth (Failure Report -> Update All ->
+           Level 2 Checkpoint -> Level 1 Service/Stack/Hygiene -> Level 0
+           Overview), refreshing affected services and hygiene after any
+           confirmed mutation.
+        4. On clean exit ('q', 'ESC', Ctrl-C), restore terminal attributes in
+           finally and print a final static overview snapshot via render_static().
+
+    Output:
+      - Return (None): Exits cleanly back to caller after printing final static
+        overview (or terminates with exit code 0 on SIGINT/SIGTERM).
+      - Side Effects: Manipulates terminal alternate buffer, cursor visibility,
+        cbreak mode, and signal handlers; executes user-confirmed Docker pull,
+        compose up, restart, and prune operations; prints static summary on exit.
+
+    Example Output:
+      None  # interactive session exits and prints static overview table
+    """
+    # ------------------------------------------------------------------
+    # Step 1: Initialize navigation, filter, and modal view state
+    # ------------------------------------------------------------------
     focus            = None      # None | ('service', id) | ('folder', stack_name) | ('update_all', mode) | ('failures', None)
     sub_idx          = 0
     l2_act           = None
@@ -3372,18 +5921,25 @@ def run_interactive(telemetry: dict, updates_only: bool = False, workers: int = 
     scroll_offset    = 0
     collapsed_stacks = set()     # multi-service stacks currently folded
 
+    # ------------------------------------------------------------------
+    # Step 2: Save termios state and register SIGINT/SIGTERM cleanup
+    # ------------------------------------------------------------------
     fd = sys.stdin.fileno()
     old_settings = termios.tcgetattr(fd)
 
     def cleanup_term():
+        """Input: None -> Objective: Restore saved termios settings, show cursor, and leave alternate screen -> Output: None."""
         try:
             termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
         except Exception:
+            # Fail-open: TTY fd may already be closed during signal teardown;
+            # still emit cursor-show and alt-screen-exit escapes afterward.
             pass
         sys.stdout.write('\033[?25h\033[?1049l')
         sys.stdout.flush()
 
     def sig_handler(signum, frame):
+        """Input: signum, frame -> Objective: Clean up terminal state cleanly on SIGINT/SIGTERM and exit 0 -> Output: SystemExit(0)."""
         cleanup_term()
         sys.exit(0)
 
@@ -3391,14 +5947,19 @@ def run_interactive(telemetry: dict, updates_only: bool = False, workers: int = 
     signal.signal(signal.SIGTERM, sig_handler)
 
     def run_busy(msg: str, fn, *args, color=None, progress: bool = True, **kwargs):
+        """Input: msg, fn, *args, **kwargs -> Objective: Run blocking TUI refresh inside alternate screen with live Braille spinner -> Output: fn return value."""
         return run_with_spinner(msg, fn, *args, color=color, clear_screen=True, progress=progress, **kwargs)
 
+    # ------------------------------------------------------------------
+    # Step 3: Enter alternate screen and run render -> poll -> dispatch loop
+    # ------------------------------------------------------------------
     try:
         sys.stdout.write('\033[?1049h\033[?25l')
         sys.stdout.flush()
         tty.setcbreak(fd)
 
         while True:
+            # Step 3a: Render header, active view body, footer, and viewport slice
             term_cols, term_rows = shutil.get_terminal_size((108, 36))
             layout = compute_layout(term_cols)
             lines = []
@@ -3524,6 +6085,7 @@ def run_interactive(telemetry: dict, updates_only: bool = False, workers: int = 
             sys.stdout.write(''.join(buf))
             sys.stdout.flush()
 
+            # Step 3b: Poll next keypress while pulsing the bottom-right marker
             marker_pos = find_ncrush_marker(visible)
             key = read_key_pulsed(timeout=0.5, marker_pos=marker_pos, term_size=(term_cols, term_rows))
             if key is None or key == 'RESIZE':
@@ -3531,6 +6093,7 @@ def run_interactive(telemetry: dict, updates_only: bool = False, workers: int = 
             if key == 'CTRL_C':
                 break
 
+            # Step 3c: Dispatch input by active drill-down view depth
             # ==================================================================
             # FAILURE DIAGNOSIS REPORT
             # ==================================================================
@@ -3564,7 +6127,9 @@ def run_interactive(telemetry: dict, updates_only: bool = False, workers: int = 
                     meta = build_action_steps_and_meta(focus[1], outdated)
                     ok, msg, fail_recs, _ = run_streaming_steps(meta['steps'], meta['title'], layout)
                     def _refresh_batch(on_progress=None):
+                        """Input: on_progress -> Objective: Refresh batch-updated services (0-80%) then Docker storage hygiene (85-100%) -> Output: None."""
                         def _sub(pct=None, detail=None, done=None, total=None):
+                            """Input: pct/detail/done/total -> Objective: Scale service refresh progress into [0, 80]% for outer spinner -> Output: None."""
                             if on_progress:
                                 p = int(round((done / total) * 80)) if (done is not None and total) else (int(pct * 0.8) if pct is not None else None)
                                 on_progress(pct=p, detail=detail)
@@ -3613,7 +6178,9 @@ def run_interactive(telemetry: dict, updates_only: bool = False, workers: int = 
                         telemetry['hygiene'] = run_busy('Refreshing Docker storage', collect_docker_hygiene)
                     else:
                         def _refresh_l2(on_progress=None):
+                            """Input: on_progress -> Objective: Refresh acted-on service/stack (0-80%) then Docker storage hygiene (85-100%) -> Output: None."""
                             def _sub(pct=None, detail=None, done=None, total=None):
+                                """Input: pct/detail/done/total -> Objective: Scale service refresh progress into [0, 80]% for outer spinner -> Output: None."""
                                 if on_progress:
                                     p = int(round((done / total) * 80)) if (done is not None and total) else (int(pct * 0.8) if pct is not None else None)
                                     on_progress(pct=p, detail=detail)
@@ -3787,6 +6354,9 @@ def run_interactive(telemetry: dict, updates_only: bool = False, workers: int = 
                         focus = ('hygiene', None)
                         sub_idx = 0; l2_act = None; status_msg = None; scroll_offset = 0
 
+    # ------------------------------------------------------------------
+    # Step 4: Restore normal terminal buffer and print static summary
+    # ------------------------------------------------------------------
     finally:
         cleanup_term()
 
@@ -3798,6 +6368,47 @@ def run_interactive(telemetry: dict, updates_only: bool = False, workers: int = 
 ################################################################################
 
 def main():
+    """
+    Input:
+      - Parameters: None (parses sys.argv[1:] via argparse).
+      - External Sources:
+          * Command-line arguments: sys.argv.
+          * Current working directory: Path.cwd().
+          * Terminal streams & theme: sys.stdin, sys.stdout, sys.stderr,
+            apply_ncrush_theme().
+          * Local Docker Engine & upstream registries via
+            collect_docker_hygiene() and collect_all().
+          * Module constant VERSION.
+
+    Objective:
+      CLI entrypoint for dockver supporting interactive TUI, static CLI (-s),
+      JSON (--json), updates-only (-u), host-wide (-A/--all), explicit path
+      scoping, and standalone Docker storage hygiene (--hygiene).
+      Processing rules:
+        1. Parse CLI arguments and auto-detect terminal light/dark theme unless
+           --json is set.
+        2. Handle standalone --hygiene mode immediately (JSON or static card).
+        3. Resolve discovery scope: -A -> host-wide; explicit path -> validate
+           directory (exit 1 if missing); omitted -> local if has_local_compose()
+           else automatic host-wide discovery.
+        4. Run collect_all() under run_with_spinner(), exit 1 with a clear
+           stderr warning if zero services/containers are found, and dispatch
+           to JSON, render_static(), or run_interactive().
+
+    Output:
+      - Return (None): Returns normally (exit code 0) on success; invokes
+        sys.exit(1) when target directory does not exist or zero services are
+        found, or sys.exit(2) via argparse on invalid CLI options.
+      - Side Effects: Writes JSON, static tables, interactive TUI, or stderr
+        error diagnostics; performs Docker/registry inspection and optional
+        user-confirmed Docker mutations in interactive mode.
+
+    Example Output:
+      None  # prints static table, JSON array, or launches interactive TUI (exit 0)
+    """
+    # ------------------------------------------------------------------
+    # Step 1: Parse CLI arguments and apply adaptive terminal theme
+    # ------------------------------------------------------------------
     parser = argparse.ArgumentParser(
         prog='dockver',
         description='Docker Compose Local vs Upstream Version Checker (ncrush UIUX TUI/CLI)',
@@ -3815,6 +6426,9 @@ def main():
     if not args.json:
         apply_ncrush_theme()
 
+    # ------------------------------------------------------------------
+    # Step 2: Handle standalone --hygiene storage audit mode
+    # ------------------------------------------------------------------
     if args.hygiene:
         hyg = run_with_spinner(
             'Scanning Docker storage',
@@ -3829,6 +6443,9 @@ def main():
         render_hygiene_static(hyg)
         return
 
+    # ------------------------------------------------------------------
+    # Step 3: Resolve Compose discovery scope (explicit, local, or host-wide)
+    # ------------------------------------------------------------------
     if args.all_host:
         host_wide = True
         root_dir = None
@@ -3847,6 +6464,9 @@ def main():
             root_dir = None
             host_wide = True
 
+    # ------------------------------------------------------------------
+    # Step 4: Collect telemetry and dispatch to JSON, static, or TUI mode
+    # ------------------------------------------------------------------
     static_mode = args.static or args.json or not sys.stdin.isatty() or not sys.stdout.isatty()
 
     telemetry = run_with_spinner(
