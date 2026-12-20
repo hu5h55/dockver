@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.8.0] - 2026-12-20
+
+### Added & Fixed
+- **`ncrush` v1.4.0 Unix / Emacs / `less` / Vim Navigation**:
+  - Viewport-aware full-page (`v`, `Ctrl+V`, `Ctrl+F`, `PgDn` and `V`, `Alt+V`, `Ctrl+B`, `PgUp`) and half-page (`d`/`Ctrl+D`, `Ctrl+U`) scrolling, keeping `u` for Updates-Only toggle.
+  - Top/bottom jumps (`g`/`Home`/`<`, `G`/`End`/`>`), Emacs line stepping (`Ctrl+N`/`Ctrl+P`), `Ctrl+L` Emacs recenter-top-bottom (`center → top → bottom`) + full screen redraw (`\033[2J\033[H`), and boxed `?` Keybindings Reference overlay.
+- **Border-Suffix Guard in `find_ncrush_marker()`**: Constrained marker detection strictly to trailing box border signatures (`─⬡─╯`, `─⬢─╯`, `-⬡-+`, `-⬢-+`) so body/footer glyphs can never be accidentally pulsed.
+
+---
+
 ## [2.7.0] - 2026-12-19
 
 ### Changed
