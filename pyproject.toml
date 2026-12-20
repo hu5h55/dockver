@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dockver"
-version = "2.8.0"
+version = "2.8.1"
 description = "dockver: Docker Compose local vs upstream image version TUI/CLI (ncrush UIUX)"
 readme = "README.md"
 license = {text = "MIT"}

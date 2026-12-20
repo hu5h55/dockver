@@ -41,7 +41,7 @@ Exit Codes:
   - 2: Invalid CLI arguments (from argparse).
 """
 
-VERSION = "2.8.0"
+VERSION = "2.8.1"
 
 import argparse
 import base64
@@ -518,6 +518,44 @@ def pad_cell(s: str, width: int, align: str = 'left', bg: str = '') -> str:
     return f'{bg}{s}{" " * pad}{RESET if bg else ""}'
 
 
+def ncrush_braille(t: float = None, animated: bool = True, truecolor: bool = None) -> str:
+    """
+    Input:
+      - Parameters:
+          * t (float | None): Optional monotonic timestamp override in seconds.
+          * animated (bool): True for border-toned 8 fps Braille heartbeat
+            ('⠋'..'⠏') in interactive mode; False for dim static '⠋'.
+          * truecolor (bool | None): Force 24-bit RGB or 256-color fallback
+            (auto-detected via supports_truecolor() when None).
+      - External Sources:
+          * Monotonic clock time.monotonic() and module globals DARK_GRAY,
+            SPINNER_FRAMES, SIG_LO, SIG_HI, RESET.
+
+    Objective:
+      Render the root ncrush bottom-left Braille border heartbeat ('╰─⠋─...')
+      constrained within border luminance (SIG_LO..SIG_HI) using 24-bit RGB
+      or automatic 256-color grayscale fallback on Terminal.app.
+
+    Output:
+      - Return (str): Single visible-cell ANSI-styled Braille glyph.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      '\\033[38;5;238m⠋\\033[0m'
+    """
+    if not animated:
+        return f'{DARK_GRAY}{SPINNER_FRAMES[0]}{RESET}'
+    now = time.monotonic() if t is None else t
+    glyph = SPINNER_FRAMES[int(now * 8.0) % len(SPINNER_FRAMES)]
+    s = math.sin(-now * 3.0)
+    v = max(0, min(255, int(SIG_LO + (SIG_HI - SIG_LO) / (1.0 + math.exp(-5.0 * s)))))
+    use_tc = supports_truecolor() if truecolor is None else truecolor
+    if use_tc:
+        return f'\033[38;2;{v};{v};{v}m{glyph}{RESET}'
+    idx = 232 + max(0, min(23, int(round((v - 8) / 10.0))))
+    return f'\033[38;5;{idx}m{glyph}{RESET}'
+
+
 def ncrush_sig(t: float = None, animated: bool = True, truecolor: bool = None) -> str:
     """
     Input:
@@ -639,7 +677,12 @@ def render_junction_line(left_widths, right_widths, left_ch, right_ch, fill_ch='
             chars.append('┬')
         else:
             chars.append(fill_ch)
-    if sig and len(chars) >= 3 and chars[-2] == fill_ch:
+    if sig and len(chars) >= 6 and chars[1] == fill_ch and chars[-2] == fill_ch:
+        body = (
+            f'{chars[0]}{RESET}{ncrush_braille(animated=sig_animated)}{col}'
+            f'{"".join(chars[2:-2])}{RESET}{ncrush_sig(animated=sig_animated)}{col}{chars[-1]}'
+        )
+    elif sig and len(chars) >= 3 and chars[-2] == fill_ch:
         body = f'{"".join(chars[:-2])}{RESET}{ncrush_sig(animated=sig_animated)}{col}{chars[-1]}'
     else:
         body = ''.join(chars)
@@ -676,6 +719,40 @@ def find_ncrush_marker(visible_lines: list):
         for suffix in ('─⬡─╯', '─⬢─╯', '-⬡-+', '-⬢-+'):
             if plain.endswith(suffix):
                 pos = len(plain) - 3
+                return (r_idx + 1, sum(char_width(c) for c in plain[:pos]) + 1)
+    return None
+
+
+def find_ncrush_braille(visible_lines: list):
+    """
+    Input:
+      - Parameters:
+          * visible_lines (list[str]): Currently rendered terminal lines (in
+            top-to-bottom order, possibly containing ANSI SGR escapes).
+      - External Sources:
+          * Module constants ANSI_RE and SPINNER_FRAMES.
+
+    Objective:
+      Locate the 1-based terminal (row, col) coordinates of the bottom-left
+      root Braille border glyph ('╰─⠋─...' or '+-⠋-...') so read_key_pulsed()
+      animates only that border cell without colliding with body/footer text.
+
+    Output:
+      - Return (tuple[int, int] | None): 1-based (row, col) coordinate pair, or
+        None if no box bottom border is visible in the current viewport.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      (24, 5)
+      None
+    """
+    for r_idx in range(len(visible_lines) - 1, -1, -1):
+        plain = ANSI_RE.sub('', visible_lines[r_idx])
+        stripped = plain.lstrip(' ')
+        lead = len(plain) - len(stripped)
+        if len(stripped) >= 4 and stripped[2] in SPINNER_FRAMES:
+            if (stripped.startswith('╰─') and stripped[3] == '─') or (stripped.startswith('+-') and stripped[3] == '-'):
+                pos = lead + 2
                 return (r_idx + 1, sum(char_width(c) for c in plain[:pos]) + 1)
     return None
 
@@ -5870,30 +5947,32 @@ def read_key(timeout: float = 0.5):
     return _parse_key_from_fd(fd)
 
 
-def read_key_pulsed(timeout: float = 0.5, marker_pos=None, term_size=None):
+def read_key_pulsed(timeout: float = 0.5, marker_pos=None, term_size=None, braille_pos=None):
     """
     Input:
       - Parameters:
           * timeout (float): Total poll window in seconds before returning None
             (default 0.5).
           * marker_pos (tuple[int, int] | None): Optional 1-based (row, col)
-            location of the ncrush ⬡/⬢ border marker to animate in place.
+            location of the bottom-right ncrush ⬡/⬢ border marker to animate.
           * term_size (tuple[int, int] | None): Previous (cols, rows) tuple
             used to detect terminal resize events.
+          * braille_pos (tuple[int, int] | None): Optional 1-based (row, col)
+            location of the bottom-left ncrush Braille border heartbeat cell.
       - External Sources:
           * Terminal streams & size: sys.stdin, sys.stdout,
             shutil.get_terminal_size(), time.monotonic().
 
     Objective:
-      Poll stdin in 60ms slices (~16.6 fps) so the bottom-right ncrush marker
-      breathes smoothly via surgical 1-cell CSI CUP writes while remaining
-      instantly responsive to keypresses and window resizes.
+      Poll stdin in 60ms slices (~16.6 fps) so both the bottom-left Braille
+      cell and bottom-right ⬡/⬢ marker breathe smoothly in one atomic CSI CUP
+      write while remaining instantly responsive to keypresses and resizes.
 
     Output:
       - Return (str | None): Decoded key token, 'RESIZE' if terminal dimensions
         changed, or None when timeout expires.
-      - Side Effects: Writes 1-cell ANSI cursor-position + ncrush_sig() updates
-        to sys.stdout when marker_pos is provided; reads from sys.stdin on input.
+      - Side Effects: Writes 1-cell ANSI cursor-position updates to sys.stdout
+        when braille_pos or marker_pos is provided; reads sys.stdin on input.
 
     Example Output:
       'ENTER'
@@ -5912,9 +5991,15 @@ def read_key_pulsed(timeout: float = 0.5, marker_pos=None, term_size=None):
             return _parse_key_from_fd(fd)
         if term_size is not None and shutil.get_terminal_size(term_size) != term_size:
             return 'RESIZE'
+        pulse_buf = []
+        if braille_pos is not None:
+            br, bc = braille_pos
+            pulse_buf.append(f'\033[{br};{bc}H{ncrush_braille(animated=True)}')
         if marker_pos is not None:
             r, c = marker_pos
-            sys.stdout.write(f'\033[{r};{c}H{ncrush_sig(animated=True)}')
+            pulse_buf.append(f'\033[{r};{c}H{ncrush_sig(animated=True)}')
+        if pulse_buf:
+            sys.stdout.write(''.join(pulse_buf))
             sys.stdout.flush()
 
 
@@ -6206,7 +6291,8 @@ def run_interactive(telemetry: dict, updates_only: bool = False, workers: int = 
 
             # Step 3b: Poll next keypress while pulsing the bottom-right marker
             marker_pos = find_ncrush_marker(visible)
-            key = read_key_pulsed(timeout=0.5, marker_pos=marker_pos, term_size=(term_cols, term_rows))
+            braille_pos = find_ncrush_braille(visible)
+            key = read_key_pulsed(timeout=0.5, marker_pos=marker_pos, term_size=(term_cols, term_rows), braille_pos=braille_pos)
             if key is None or key == 'RESIZE':
                 continue
             if key == 'CTRL_C':

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.8.1] - 2026-12-20
+
+### Added
+- **Root Symmetric Bottom Border (`ncrush` v1.5.0 — `╰─⠋───⬡─╯`)**: Permanently anchored a border-toned Braille heartbeat (`⠋..⠏`, static dim `⠋` in `-s` mode) at bottom-left `chars[1]` (`+1` from `╰`) mirrored with the bottom-right `⬡`/`⬢` signature at `chars[-2]` (`-1` from `╯`), pulsing both cells atomically in `read_key_pulsed()`.
+
+---
+
 ## [2.8.0] - 2026-12-20
 
 ### Added & Fixed
