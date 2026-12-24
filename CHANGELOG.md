@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.9.1] - 2026-12-25
+
+### Changed
+- **Dynamic Full-Width Layout**: Removed hardcoded `108`-column outer cap and `28`-column service column cap in `compute_layout()` so `dockver` scales dynamically across the full terminal width.
+
+---
+
 ## [2.9.0] - 2026-12-25
 
 ### Added

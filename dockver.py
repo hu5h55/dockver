@@ -41,7 +41,7 @@ Exit Codes:
   - 2: Invalid CLI arguments (from argparse).
 """
 
-VERSION = "2.9.0"
+VERSION = "2.9.1"
 
 import argparse
 import base64
@@ -4688,10 +4688,10 @@ def compute_layout(term_cols: int) -> dict:
       - External Sources: None.
 
     Objective:
-      Compute the 5-column overview table geometry bounded cleanly between 84
-      and 108 outer columns (leaving 4 columns margin on wider terminals) so
-      every view renders with zero line-wrapping or border drift across 84,
-      108, and 140+ column viewports.
+      Compute the 5-column overview table geometry dynamically across the full
+      terminal width (floor 84 cols, zero hardcoded upper cap, symmetric 2-col
+      margins) so every view renders with zero line-wrapping or border drift
+      across narrow, standard, and ultrawide viewports.
 
     Output:
       - Return (dict): Layout specification with keys:
@@ -4709,13 +4709,13 @@ def compute_layout(term_cols: int) -> dict:
           'inner_w': 104,
       }
     """
-    target_outer = max(84, min(108, term_cols - 4))
+    target_outer = max(84, term_cols - 4)
     inner_w = target_outer - 2
     avail = inner_w - 14
     w_state  = 8
     w_status = 10
     rem = max(52, avail - w_state - w_status)
-    w_svc = max(20, min(28, int(rem * 0.34)))
+    w_svc = max(20, int(rem * 0.30))
     rem2 = rem - w_svc
     w_loc = rem2 // 2
     w_up  = rem2 - w_loc
