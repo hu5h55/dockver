@@ -41,7 +41,7 @@ Exit Codes:
   - 2: Invalid CLI arguments (from argparse).
 """
 
-VERSION = "2.8.1"
+VERSION = "2.9.0"
 
 import argparse
 import base64
@@ -5818,6 +5818,200 @@ def render_static(telemetry: dict, updates_only: bool = False):
     print()
 
 
+def collect_docker_zero_trust(timeout: float = 10.0, on_progress=None) -> dict:
+    """
+    Input:
+      - Parameters:
+          * timeout (float): Subprocess timeout in seconds (default 10.0).
+          * on_progress (callable | None): Optional spinner progress callback.
+      - External Sources:
+          * Subprocesses (read-only): `docker ps -q` and `docker inspect <ids>`.
+
+    Objective:
+      Evaluate every running Docker container against Zero Trust workload
+      isolation principles without modifying containers or contacting external
+      registries:
+        1. Flag Privileged containers (HIGH).
+        2. Flag host network/PID namespaces and /var/run/docker.sock mounts (MED).
+        3. Flag floating unpinned tags (missing @sha256: and tag in latest/1/2/3/9),
+           wildcard 0.0.0.0/:: published ports, and root container user (INFO).
+        4. Compute an overall workload Zero Trust verdict and compliance score.
+
+    Output:
+      - Return (dict): Keys verdict ('COMPLIANT'|'WARN'|'NON-COMPLIANT'),
+        score_pct (int), containers_checked (int), error (str), containers
+        (list[dict]), counts (dict[str, int]).
+      - Side Effects: Read-only local Docker Engine queries via subprocess.
+
+    Example Output:
+      {
+          'verdict': 'WARN',
+          'score_pct': 75,
+          'containers_checked': 12,
+          'error': '',
+          'containers': [{'name': 'caddy', 'image': 'caddy:2', 'severity': 'INFO', 'issues': ['floating-tag', 'wildcard-port']}],
+          'counts': {'HIGH': 0, 'MED': 2, 'INFO': 6, 'PASS': 4},
+      }
+    """
+    # Step 1: Enumerate running container IDs via read-only docker ps.
+    if on_progress:
+        on_progress(pct=15, detail='listing running containers')
+    try:
+        ps_res = subprocess.run(['docker', 'ps', '-q'], capture_output=True, text=True, timeout=timeout)
+    except Exception as exc:
+        # Fail-closed: surface Docker CLI error cleanly.
+        return {'verdict': 'NON-COMPLIANT', 'score_pct': 0, 'containers_checked': 0, 'error': str(exc), 'containers': [], 'counts': {'HIGH': 1, 'MED': 0, 'INFO': 0, 'PASS': 0}}
+    if ps_res.returncode != 0:
+        return {'verdict': 'NON-COMPLIANT', 'score_pct': 0, 'containers_checked': 0, 'error': ps_res.stderr.strip()[:160], 'containers': [], 'counts': {'HIGH': 1, 'MED': 0, 'INFO': 0, 'PASS': 0}}
+
+    cids = [c.strip() for c in ps_res.stdout.splitlines() if c.strip()]
+    if not cids:
+        return {'verdict': 'COMPLIANT', 'score_pct': 100, 'containers_checked': 0, 'error': '', 'containers': [], 'counts': {'HIGH': 0, 'MED': 0, 'INFO': 0, 'PASS': 0}}
+
+    if on_progress:
+        on_progress(pct=55, detail=f'inspecting {len(cids)} containers')
+    try:
+        ins_res = subprocess.run(['docker', 'inspect'] + cids, capture_output=True, text=True, timeout=timeout)
+        inspected = json.loads(ins_res.stdout) if ins_res.returncode == 0 else []
+    except Exception as exc:
+        # Fail-closed: report inspect failure explicitly.
+        return {'verdict': 'NON-COMPLIANT', 'score_pct': 0, 'containers_checked': 0, 'error': str(exc), 'containers': [], 'counts': {'HIGH': 1, 'MED': 0, 'INFO': 0, 'PASS': 0}}
+
+    rows = []
+    counts = {'HIGH': 0, 'MED': 0, 'INFO': 0, 'PASS': 0}
+    for c in inspected:
+        cname = (c.get('Name') or '').lstrip('/')
+        cfg = c.get('Config') or {}
+        hc = c.get('HostConfig') or {}
+        img = str(cfg.get('Image') or '')
+        issues = []
+        sev = 'PASS'
+
+        if hc.get('Privileged'):
+            issues.append('privileged')
+            sev = 'HIGH'
+        if hc.get('NetworkMode') == 'host':
+            issues.append('host-net')
+            if sev != 'HIGH':
+                sev = 'MED'
+        if hc.get('PidMode') == 'host':
+            issues.append('host-pid')
+            if sev != 'HIGH':
+                sev = 'MED'
+        if any('/docker.sock' in str(m.get('Source') or '') for m in (c.get('Mounts') or [])):
+            issues.append('docker.sock')
+            if sev != 'HIGH':
+                sev = 'MED'
+
+        tag = img.rsplit(':', 1)[-1] if (':' in img and '@sha256:' not in img) else ''
+        if '@sha256:' not in img and tag in ('', 'latest', '1', '2', '3', '9'):
+            issues.append('floating-tag')
+            if sev == 'PASS':
+                sev = 'INFO'
+        pb = hc.get('PortBindings') or {}
+        has_wild = any(
+            (b.get('HostIp') in ('', '0.0.0.0', '::', None))
+            for blist in pb.values() if isinstance(blist, list) for b in blist if isinstance(b, dict)
+        )
+        if has_wild:
+            issues.append('wildcard-port')
+            if sev == 'PASS':
+                sev = 'INFO'
+        if str(cfg.get('User') or '').strip() in ('', '0', 'root'):
+            issues.append('root-user')
+            if sev == 'PASS':
+                sev = 'INFO'
+
+        counts[sev] += 1
+        rows.append({'name': cname, 'image': img, 'severity': sev, 'issues': issues})
+
+    rows.sort(key=lambda r: ({'HIGH': 0, 'MED': 1, 'INFO': 2, 'PASS': 3}[r['severity']], r['name'].lower()))
+    if on_progress:
+        on_progress(pct=100, detail='done')
+    total = len(rows)
+    clean_eq = counts['PASS'] + 0.85 * counts['INFO'] + 0.4 * counts['MED']
+    score_pct = int(round((clean_eq / max(1, total)) * 100))
+    verdict = 'NON-COMPLIANT' if counts['HIGH'] else ('WARN' if counts['MED'] else 'COMPLIANT')
+    return {
+        'verdict': verdict,
+        'score_pct': score_pct,
+        'containers_checked': total,
+        'error': '',
+        'containers': rows,
+        'counts': counts,
+    }
+
+
+def render_zero_trust_static(zt: dict):
+    """
+    Input:
+      - Parameters:
+          * zt (dict): Payload from collect_docker_zero_trust().
+      - External Sources: Terminal width & TTY state via shutil.get_terminal_size().
+
+    Objective:
+      Print a single non-interactive ncrush Docker Zero Trust Workload Posture
+      card to stdout for standalone 'dockver -z' invocations.
+
+    Output:
+      - Return (None): Prints rendered Zero Trust card to stdout.
+      - Side Effects: Writes multi-line ANSI card to sys.stdout.
+
+    Example Output:
+      None  # prints boxed DOCKVER ZERO TRUST card with symmetric ╰─⠋───⬡─╯ footer
+    """
+    term_cols = shutil.get_terminal_size((108, 36)).columns if sys.stdout.isatty() else 108
+    layout = compute_layout(max(108, term_cols) if not sys.stdout.isatty() else term_cols)
+    inner_w = layout['inner_w']
+    indent = ' '
+    v = zt['verdict']
+    vcol = GREEN if v == 'COMPLIANT' else (YELLOW if v == 'WARN' else RED)
+    cnts = zt['counts']
+    rem_w = max(40, inner_w - 41)
+    w_img = max(20, int(rem_w * 0.45))
+    w_cols = [22, 8, w_img, rem_w - w_img]
+    aligns = ['left', 'left', 'left', 'left']
+
+    lines = [
+        render_junction_line([], [inner_w - 2], '╭', '╮', '─', DARK_GRAY, indent),
+        render_full_span_row(
+            f'{BOLD}{CYAN}DOCKVER ZERO TRUST{RESET} {GRAY}— {vcol}{BOLD}{v} ({zt["score_pct"]}%){RESET}  '
+            f'{DARK_GRAY}│{RESET}  {RED if cnts["HIGH"] else GREEN}{cnts["HIGH"]} HIGH{RESET} · '
+            f'{YELLOW if cnts["MED"] else GRAY}{cnts["MED"]} MED{RESET} · {CYAN}{cnts["INFO"]} INFO{RESET} · '
+            f'{GREEN}{cnts["PASS"]} PASS{RESET}  {GRAY}({zt["containers_checked"]} running){RESET}',
+            inner_w, DARK_GRAY, indent,
+        ),
+        render_junction_line([inner_w - 2], w_cols, '├', '┤', '─', DARK_GRAY, indent),
+        render_grid_row(
+            [f'{BOLD}{WHITE}{h}{RESET}' for h in ('CONTAINER', 'SEV', 'IMAGE', 'ZERO TRUST FLAGS')],
+            w_cols, aligns, DARK_GRAY, indent,
+        ),
+        render_junction_line(w_cols, w_cols, '├', '┤', '─', DARK_GRAY, indent),
+    ]
+    if zt.get('error'):
+        lines.append(render_full_span_row(f'{RED}✖ Docker error: {zt["error"]}{RESET}', inner_w, DARK_GRAY, indent))
+    else:
+        for r in zt['containers']:
+            sev = r['severity']
+            scol = RED if sev == 'HIGH' else (YELLOW if sev == 'MED' else (CYAN if sev == 'INFO' else GREEN))
+            badge = f'{scol}■ {sev}{RESET}'
+            flags = ', '.join(r['issues']) if r['issues'] else 'clean'
+            lines.append(render_grid_row(
+                [f'{WHITE}{r["name"]}{RESET}', badge, f'{GRAY}{r["image"]}{RESET}', f'{scol if sev != "PASS" else GREEN}{flags}{RESET}'],
+                w_cols, aligns, DARK_GRAY, indent,
+            ))
+    lines.append(render_junction_line(w_cols if not zt.get('error') else [inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+    lines.append(render_full_span_row(
+        f'{GRAY}Read-only Zero Trust inspection (zero image pulls, zero container mutations). Run {CYAN}dockver -A -s{GRAY} for upstream digest drift.{RESET}',
+        inner_w, DARK_GRAY, indent,
+    ))
+    lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=False))
+    print()
+    for ln in lines:
+        print(ln)
+    print()
+
+
 def render_hygiene_static(hyg: dict):
     """
     Input:
@@ -6667,6 +6861,7 @@ def main():
     parser.add_argument('-s', '--static', action='store_true', help='Print static table and exit (auto-enabled when piped)')
     parser.add_argument('-u', '--updates-only', action='store_true', help='Only show services with updates/restarts/errors')
     parser.add_argument('--hygiene', action='store_true', help='Inspect Docker storage, stale images, volumes, and build cache only')
+    parser.add_argument('-z', '--zero-trust', dest='zero_trust', action='store_true', help='Run read-only Docker container Zero Trust workload audit')
     parser.add_argument('--json', action='store_true', help='Output raw JSON')
     parser.add_argument('-w', '--workers', type=int, default=8, help='Parallel registry queries (default: 8)')
     parser.add_argument('-v', '--version', action='version', version=f'dockver v{VERSION}')
@@ -6676,8 +6871,22 @@ def main():
         apply_ncrush_theme()
 
     # ------------------------------------------------------------------
-    # Step 2: Handle standalone --hygiene storage audit mode
+    # Step 2: Handle standalone --zero-trust and --hygiene audit modes
     # ------------------------------------------------------------------
+    if args.zero_trust:
+        zt = run_with_spinner(
+            'Auditing Docker Zero Trust',
+            collect_docker_zero_trust,
+            clear_screen=False,
+            enabled=not args.json,
+            progress=True,
+        )
+        if args.json:
+            print(json.dumps(zt, indent=2))
+            return
+        render_zero_trust_static(zt)
+        return
+
     if args.hygiene:
         hyg = run_with_spinner(
             'Scanning Docker storage',

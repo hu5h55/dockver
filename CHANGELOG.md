@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.9.0] - 2026-12-25
+
+### Added
+- **Zero Trust Workload Audit (`-z` / `--zero-trust`)**: Added `collect_docker_zero_trust()` and `render_zero_trust_static()` providing a strictly read-only Docker container isolation audit (zero image pulls, zero mutations) flagging `privileged`, `host-net`, `host-pid`, `/var/run/docker.sock` mounts, `floating-tag`, `wildcard-port`, and `root-user`, with full `--json` and `ncrush` static box support.
+
+---
+
 ## [2.8.1] - 2026-12-20
 
 ### Added
